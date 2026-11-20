@@ -355,6 +355,11 @@ internal sealed class MainForm : Form
 
 		if (!string.IsNullOrWhiteSpace(url))
 		{
+			if (ExternalProtocolLauncher.TryLaunchExternalProtocol(url))
+			{
+				Program.QaLog($"OpenExternalUrl routed to external OS protocol: {url}");
+				return;
+			}
 			Program.QaLog($"OpenExternalUrl opening tab: {url}");
 			AddTab(url, activate: true);
 		}
@@ -1503,6 +1508,11 @@ internal sealed class MainForm : Form
 		if (_cefCloseDeferralStarted && !_cefCloseDeferralCompleted)
 		{
 			Program.QaLog("tab creation ignored while browser close callbacks are draining");
+			return;
+		}
+		if (!string.IsNullOrWhiteSpace(url) && ExternalProtocolLauncher.TryLaunchExternalProtocol(url))
+		{
+			Program.QaLog($"AddTab routed to external OS protocol: {url}");
 			return;
 		}
 		BrowserTab tab;

@@ -93,6 +93,11 @@ internal sealed class FocusFenseNavigationHandler : RequestHandler
 		catch
 		{
 		}
+		if (ExternalProtocolLauncher.TryLaunchExternalProtocol(targetUrl))
+		{
+			Program.QaLog($"CEF open-url-from-tab routed to external OS protocol: {targetUrl}");
+			return true;
+		}
 		if (!BrowserPopupHandler.IsTabDisposition(targetDisposition))
 		{
 			return base.OnOpenUrlFromTab(chromiumWebBrowser, browser, frame, targetUrl, targetDisposition, userGesture);
@@ -110,6 +115,11 @@ internal sealed class FocusFenseNavigationHandler : RequestHandler
 	protected override bool OnBeforeBrowse(IWebBrowser chromiumWebBrowser, IBrowser browser, IFrame frame, IRequest request, bool userGesture, bool isRedirect)
 	{
 		string url = request.Url;
+		if (ExternalProtocolLauncher.TryLaunchExternalProtocol(url))
+		{
+			Program.QaLog($"CEF OnBeforeBrowse routed to external OS protocol: {url}");
+			return true;
+		}
 		if (browser.IsPopup && BrowserPopupHandler.IsFocusFenseSensitivePopupTarget(url))
 		{
 			_openInTab?.Invoke(url, arg2: false);

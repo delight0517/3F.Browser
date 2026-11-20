@@ -142,6 +142,11 @@ internal sealed class BrowserPopupHandler : LifeSpanHandler
 		catch
 		{
 		}
+		if (ExternalProtocolLauncher.TryLaunchExternalProtocol(targetUrl))
+		{
+			Program.QaLog($"CEF popup routed to external OS protocol: {targetUrl}");
+			return true;
+		}
 		bool flag = targetFrameName.StartsWith("__3f_background_tab_", StringComparison.Ordinal);
 		bool value = IsTabDisposition(targetDisposition);
 		string url;
