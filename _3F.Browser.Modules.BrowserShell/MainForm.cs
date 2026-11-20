@@ -322,6 +322,44 @@ internal sealed class MainForm : Form
 	[DllImport("user32.dll", SetLastError = true)]
 	private static extern bool GetWindowRect(nint hWnd, out NativeWindowRect rect);
 
+	[DllImport("user32.dll")]
+	private static extern bool SetForegroundWindow(nint hWnd);
+
+	[DllImport("user32.dll")]
+	private static extern bool ShowWindow(nint hWnd, int nCmdShow);
+
+	private const int SW_RESTORE = 9;
+
+	public void OpenExternalUrl(string? url)
+	{
+		if (InvokeRequired)
+		{
+			BeginInvoke(new Action(() => OpenExternalUrl(url)));
+			return;
+		}
+		try
+		{
+			if (WindowState == FormWindowState.Minimized)
+			{
+				WindowState = FormWindowState.Normal;
+			}
+			ShowWindow(Handle, SW_RESTORE);
+			BringToFront();
+			Activate();
+			SetForegroundWindow(Handle);
+		}
+		catch (Exception ex)
+		{
+			Program.QaLog($"OpenExternalUrl activation error: {ex.Message}");
+		}
+
+		if (!string.IsNullOrWhiteSpace(url))
+		{
+			Program.QaLog($"OpenExternalUrl opening tab: {url}");
+			AddTab(url, activate: true);
+		}
+	}
+
 	public MainForm(string dataRoot, BrowserAppearance appearance, FocusFenseRuleAdapter rules, BrowserDesignTokens theme, bool enableOnlyChatBridgeForQa = false, string? initialUrl = null, bool backgroundQaMode = false, MainForm? sharedWindowOwner = null, bool enableSessionPersistenceForQa = false, bool dailyYoutubeBudgetQa = false, string? sessionWindowId = null, BrowserSessionStore.Snapshot? restoredSession = null, bool youtubeAccountSyncSmoke = false, bool qaAllowNewWindowCreation = false, bool privateBrowsing = false, bool qaLinkContextMenuSmoke = false, bool qaPermissionSmoke = false, bool qaToolbarLayoutSmoke = false, bool qaYoutubeLeaseFlowSmoke = false, bool qaExtensionStartupSmoke = false)
 	{
 		_dataRoot = dataRoot;

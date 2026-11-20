@@ -337,6 +337,13 @@ internal static class Program
 
 	private static Mutex? _mutex;
 
+	private static MainForm? _activeMainForm;
+
+	internal static void OpenUrlInRunningInstance(string? url)
+	{
+		_activeMainForm?.OpenExternalUrl(url);
+	}
+
 	private static FocusFenseRuleAdapter? _focusFense;
 
 	private static BrowserDesignTokens? _theme;
@@ -384,6 +391,13 @@ internal static class Program
 			using JsonDocument purgedPrefs = JsonDocument.Parse(File.ReadAllText(Path.Combine(purgeDefault, "Preferences")));
 			Require(!File.Exists(Path.Combine(purgeSessions, "Session_12345")) && !File.Exists(Path.Combine(purgeSessions, "Tabs_12345")) && !File.Exists(Path.Combine(purgeDefault, "Current Session")) && File.ReadAllText(Path.Combine(purgeNetwork, "Cookies")) == "cookie-sentinel" && File.ReadAllText(Path.Combine(purgeThreeFSession, "windows-v1.json")) == "{\"schemaVersion\":1,\"windows\":[]}" && purgedPrefs.RootElement.GetProperty("profile").GetProperty("exit_type").GetString() == "Normal" && purgedPrefs.RootElement.GetProperty("profile").GetProperty("exited_cleanly").GetBoolean() && purgedPrefs.RootElement.GetProperty("session").GetProperty("restore_on_startup").GetInt32() == 1, "Chromium session-restore purge removes Chromium Session/Tabs and sets Normal exit without forcing restore_on_startup=5 while preserving cookies and 3F window sessions");
 			Require(BrowserPopupHandler.IsFocusFenseSensitivePopupTarget("https://www.youtube-nocookie.com/embed/abc") && BrowserPopupHandler.IsFocusFenseSensitivePopupTarget("https://www.google.co.kr/search?q=test") && !BrowserPopupHandler.IsFocusFenseSensitivePopupTarget("https://accounts.google.com/"), "popup sensitive guard covers youtube-nocookie and regional Google search while allowing Google accounts");
+			string dummyUrlShortcut = Path.Combine(text, "test-shortcut.url");
+			File.WriteAllText(dummyUrlShortcut, "[InternetShortcut]\r\nURL=https://www.millie.co.kr/book\r\n");
+			Require(BrowserLaunchRequest.Resolve(new[] { "https://www.millie.co.kr/" }) == "https://www.millie.co.kr/" &&
+				BrowserLaunchRequest.Resolve(new[] { "--url=https://www.millie.co.kr/" }) == "https://www.millie.co.kr/" &&
+				BrowserLaunchRequest.Resolve(new[] { "\"https://www.millie.co.kr/view\"" }) == "https://www.millie.co.kr/view" &&
+				BrowserLaunchRequest.Resolve(new[] { dummyUrlShortcut }) == "https://www.millie.co.kr/book" &&
+				!string.IsNullOrEmpty(BrowserInstanceIpc.GetPipeName(purgeRoot)), "BrowserLaunchRequest resolves direct, flagged, quoted, and .url shortcut targets, and IPC pipe name generates stably");
 			string text2 = "chrome-extension://jihaffpcabhjidbhehagcnmmebhmokkp/control.html";
 			Require(FocusFenseDnrControlLoadGuard.IsStaleCompletion("about:blank", text2, registered: true) && !FocusFenseDnrControlLoadGuard.IsStaleCompletion(text2, text2, registered: true) && !FocusFenseDnrControlLoadGuard.IsStaleCompletion("about:blank", text2, registered: false) && !FocusFenseDnrControlLoadGuard.IsStaleCompletion("about:blank", "about:blank", registered: true), "FocusFense DNR control page guard ignores stale completion only while the current main frame remains on the verified extension URL");
 			SitePermissionStore sitePermissionStore = new SitePermissionStore(Path.Combine(text, "site-permissions"));
@@ -1591,7 +1605,10 @@ internal static class Program
 			_mutex = new Mutex(initiallyOwned: true, name, out var createdNew);
 			if (!createdNew)
 			{
-				QaLog("single-instance mutex already held; exit");
+				QaLog("single-instance mutex already held; attempting IPC forward");
+				string? targetUrl = (extensionStartupSmoke ? null : ((flag14 || noActivateQa) ? null : BrowserLaunchRequest.Resolve(args)));
+				bool forwarded = BrowserInstanceIpc.TrySendUrlToRunningInstance(targetUrl, text);
+				QaLog($"single-instance IPC forwarded={forwarded}; exiting secondary process");
 				return 0;
 			}
 			QaLog("single-instance acquired");
@@ -1600,19 +1617,18 @@ internal static class Program
 				CachePath = Path.Combine(text, "Profile", "Cache"),
 				RootCachePath = Path.Combine(text, "Profile"),
 				PersistSessionCookies = true,
-				BrowserSubprocessPath = Environment.ProcessPath,
+				BrowserSubprocessPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CefSharp.BrowserSubprocess.exe"),
 				LogFile = Path.Combine(text, "Logs", "cef.log"),
-				LogSeverity = LogSeverity.Warning
+				LogSeverity = LogSeverity.Info
 			};
 			cefSettings2.CefCommandLineArgs["disable-features"] = "MediaRouter";
 			cefSettings2.CefCommandLineArgs["enable-chrome-runtime"] = "1";
-			cefSettings2.CefCommandLineArgs["use-gl"] = "angle";
-			cefSettings2.CefCommandLineArgs["use-angle"] = "d3d11";
-			cefSettings2.CefCommandLineArgs["enable-gpu-rasterization"] = "1";
-			cefSettings2.CefCommandLineArgs["enable-zero-copy"] = "1";
-			cefSettings2.CefCommandLineArgs["enable-webgl"] = "1";
 			cefSettings2.CefCommandLineArgs["autoplay-policy"] = "no-user-gesture-required";
 			cefSettings2.CefCommandLineArgs["no-startup-window"] = "1";
+			cefSettings2.CefCommandLineArgs["enable-webgl"] = "1";
+			cefSettings2.CefCommandLineArgs["ignore-gpu-blocklist"] = "1";
+			cefSettings2.CefCommandLineArgs["disable-gpu-watchdog"] = "1";
+			cefSettings2.CefCommandLineArgs["disable-gpu-sandbox"] = "1";
 			CefSharpSettings.RuntimeStyle = CefRuntimeStyle.Chrome;
 			QaLog("CEF windowed runtime style configured=Chrome; extension/API behavior requires candidate verification");
 			if ((downloadResumeSmoke || downloadInterruptSmoke || downloadManualInterruptedResumeSmoke) && !externalDownloadResumeSmoke)
@@ -1638,6 +1654,7 @@ internal static class Program
 			QaLog($"CEF registered startup extensions count={readOnlyList.Count}; FocusFense DNR retained={cefSettings2.CefCommandLineArgs["load-extension"].Contains(FocusFenseDnrController.ExtensionDirectory, StringComparison.OrdinalIgnoreCase)}");
 			Directory.CreateDirectory(Path.GetDirectoryName(cefSettings2.LogFile));
 			QaLog($"CEF initialize begin subprocess={cefSettings2.BrowserSubprocessPath} cache={cefSettings2.CachePath} focusFenseDnrExtensionSha256={value4}");
+			ResetLocalStateCrashStreak(text);
 			ChromiumSessionRestoreBlocker.PurgeBeforeCefInit(text);
 			Cef.EnableWaitForBrowsersToClose();
 			QaLog("CEF browser-close draining enabled before initialize");
@@ -1710,6 +1727,8 @@ internal static class Program
 			goto IL_2800;
 			IL_2800:
 			MainForm mainForm = new MainForm(text, initialAppearance, _focusFense, _theme, args.Contains<string>("--qa-onlychat-bridge", StringComparer.OrdinalIgnoreCase), initialUrl, flag14 || noActivateQa || sessionRestoreSmoke || windowSessionRestoreSmoke || ctrlWSmoke || ctrlNSmoke || (popupSmoke && noActivateQa) || downloadCancelSmoke || downloadResumeSmoke || downloadInterruptSmoke || downloadManualInterruptedResumeSmoke || privateWindowSmoke || permissionSmoke, null, toolbarLayoutSmoke || sessionRestoreSmoke || windowSessionRestoreSmoke || ctrlWSmoke || privateWindowSmoke, args.Contains<string>("--qa-youtube-daily-limit", StringComparer.OrdinalIgnoreCase), null, null, youtubeAccountSyncSmoke, ctrlNSmoke || privateWindowSmoke || linkContextMenuSmoke, privateBrowsing: false, linkContextMenuSmoke, permissionSmoke, toolbarLayoutSmoke, youtubeLeaseFlowSmoke, extensionStartupSmoke);
+			_activeMainForm = mainForm;
+			using IDisposable? ipcServer = (IsQa(args) ? null : BrowserInstanceIpc.StartServer(mainForm, text));
 			mainForm.HandleCreated += delegate
 			{
 				QaLog($"main form handle created hwnd=0x{((IntPtr)mainForm.Handle).ToInt64():X} visible={mainForm.Visible}");
@@ -1950,6 +1969,7 @@ internal static class Program
 			Cef.WaitForBrowsersToClose();
 			QaLog("CEF browser close callbacks drained; shutdown begin");
 			Cef.Shutdown();
+			ResetLocalStateCrashStreak(text);
 			ChromiumSessionRestoreBlocker.PurgeBeforeCefInit(text);
 			if (downloadSmoke)
 			{
@@ -2005,5 +2025,35 @@ internal static class Program
 			throw new ArgumentException("3F QA data must stay in a dedicated 3f-qa-* folder under the system temporary directory.");
 		}
 		return fullPath;
+	}
+
+	private static void ResetLocalStateCrashStreak(string dataRoot)
+	{
+		try
+		{
+			string localStatePath = Path.Combine(dataRoot, "Profile", "Local State");
+			if (!File.Exists(localStatePath))
+			{
+				return;
+			}
+			string raw = File.ReadAllText(localStatePath);
+			System.Text.Json.Nodes.JsonNode? rootNode = System.Text.Json.Nodes.JsonNode.Parse(raw);
+			if (rootNode is System.Text.Json.Nodes.JsonObject obj)
+			{
+				obj["variations_crash_streak"] = 0;
+				if (obj["user_experience_metrics"] is System.Text.Json.Nodes.JsonObject uem && uem["stability"] is System.Text.Json.Nodes.JsonObject stab)
+				{
+					stab["system_crash_count"] = 0;
+				}
+				string tmp = localStatePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+				File.WriteAllText(tmp, obj.ToJsonString());
+				File.Move(tmp, localStatePath, overwrite: true);
+				QaLog("reset variations_crash_streak in Local State to 0");
+			}
+		}
+		catch (Exception ex)
+		{
+			QaLog("ResetLocalStateCrashStreak failed: " + ex.Message);
+		}
 	}
 }

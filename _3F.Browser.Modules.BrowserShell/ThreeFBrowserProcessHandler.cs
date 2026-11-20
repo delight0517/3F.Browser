@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using CefSharp;
 using CefSharp.Handler;
@@ -15,6 +16,33 @@ internal sealed class ThreeFBrowserProcessHandler : BrowserProcessHandler
 	protected override bool OnAlreadyRunningAppRelaunch(IReadOnlyDictionary<string, string> commandLine, string currentDirectory)
 	{
 		Program.QaLog("CEF OnAlreadyRunningAppRelaunch intercepted and suppressed native Chromium window fallback");
+		try
+		{
+			if (commandLine != null)
+			{
+				List<string> args = new List<string>();
+				foreach (var kvp in commandLine)
+				{
+					if (!string.IsNullOrEmpty(kvp.Key))
+					{
+						if (string.IsNullOrEmpty(kvp.Value))
+						{
+							args.Add(kvp.Key);
+						}
+						else
+						{
+							args.Add($"--{kvp.Key}={kvp.Value}");
+						}
+					}
+				}
+				string? url = BrowserLaunchRequest.Resolve(args);
+				Program.OpenUrlInRunningInstance(url);
+			}
+		}
+		catch (Exception ex)
+		{
+			Program.QaLog($"OnAlreadyRunningAppRelaunch forwarding error: {ex.Message}");
+		}
 		return true;
 	}
 }

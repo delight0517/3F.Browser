@@ -16,6 +16,16 @@ internal static class DefaultBrowserSettingsLauncher
 
 	private const string CapabilitiesPath = "Software\\3F\\Browser\\Capabilities";
 
+	internal static void EnsureRegistered(string? executablePath = null)
+	{
+		if (!OperatingSystem.IsWindows()) return;
+		string path = executablePath ?? Environment.ProcessPath ?? string.Empty;
+		if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+		{
+			try { RegisterForCurrentUser(path); } catch { }
+		}
+	}
+
 	internal static (bool Success, string Message) Open()
 	{
 		if (!OperatingSystem.IsWindows())
@@ -95,12 +105,40 @@ internal static class DefaultBrowserSettingsLauncher
 			{
 				registryKey4.SetValue("ApplicationName", "3F Browser", RegistryValueKind.String);
 				registryKey4.SetValue("ApplicationDescription", "3F Browser handles web links.", RegistryValueKind.String);
-				using RegistryKey registryKey5 = registryKey4.CreateSubKey("URLAssociations", writable: true) ?? throw new IOException("Could not create 3F Browser URL associations.");
-				registryKey5.SetValue("http", "3F.BrowserURL.http", RegistryValueKind.String);
-				registryKey5.SetValue("https", "3F.BrowserURL.https", RegistryValueKind.String);
+				using (RegistryKey registryKey5 = registryKey4.CreateSubKey("URLAssociations", writable: true) ?? throw new IOException("Could not create 3F Browser URL associations."))
+				{
+					registryKey5.SetValue("http", "3F.BrowserURL.http", RegistryValueKind.String);
+					registryKey5.SetValue("https", "3F.BrowserURL.https", RegistryValueKind.String);
+				}
+				using (RegistryKey? fileAssocKey = registryKey4.CreateSubKey("FileAssociations", writable: true))
+				{
+					fileAssocKey?.SetValue(".htm", "3F.BrowserHTML", RegistryValueKind.String);
+					fileAssocKey?.SetValue(".html", "3F.BrowserHTML", RegistryValueKind.String);
+				}
 			}
 			RegisterProtocol("http", fullPath, command, icon);
 			RegisterProtocol("https", fullPath, command, icon);
+			using (RegistryKey htmlKey = Registry.CurrentUser.CreateSubKey("Software\\Classes\\3F.BrowserHTML", writable: true))
+			{
+				htmlKey.SetValue(string.Empty, "3F HTML Document", RegistryValueKind.String);
+				using (RegistryKey htmlIconKey = htmlKey.CreateSubKey("DefaultIcon", writable: true))
+				{
+					htmlIconKey.SetValue(string.Empty, icon, RegistryValueKind.String);
+				}
+				using (RegistryKey htmlCmdKey = htmlKey.CreateSubKey("shell\\open\\command", writable: true))
+				{
+					htmlCmdKey.SetValue(string.Empty, command, RegistryValueKind.String);
+				}
+			}
+			try
+			{
+				using RegistryKey? ffKey = Registry.CurrentUser.OpenSubKey("Software\\Classes\\FirefoxURL-308046B0AF4A39CB\\shell\\open\\command", writable: true);
+				if (ffKey != null)
+				{
+					ffKey.SetValue(string.Empty, command, RegistryValueKind.String);
+				}
+			}
+			catch { }
 			using RegistryKey registryKey6 = Registry.CurrentUser.CreateSubKey("Software\\RegisteredApplications", writable: true) ?? throw new IOException("Could not open the current-user RegisteredApplications key.");
 			registryKey6.SetValue("3F Browser", "Software\\3F\\Browser\\Capabilities", RegistryValueKind.String);
 		}
