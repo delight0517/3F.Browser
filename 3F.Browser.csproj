@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk.WindowsDesktop">
+  <PropertyGroup>
+    <AssemblyName>3F.Browser</AssemblyName>
+    <GenerateAssemblyInfo>False</GenerateAssemblyInfo>
+    <OutputType>WinExe</OutputType>
+    <UseWindowsForms>True</UseWindowsForms>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+  </PropertyGroup>
+  <PropertyGroup>
+    <LangVersion>preview</LangVersion>
+    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <PropertyGroup>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="ApplicationConfiguration.cs" />
+    <Compile Remove="recovery\**\*.cs" />
+    <Compile Remove="work\**\*.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="CefSharp">
+      <HintPath>C:\Users\delig\AppData\Local\Programs\3F Browser\CefSharp.dll</HintPath>
+    </Reference>
+    <Reference Include="CefSharp.WinForms">
+      <HintPath>C:\Users\delig\AppData\Local\Programs\3F Browser\CefSharp.WinForms.dll</HintPath>
+    </Reference>
+    <Reference Include="CefSharp.Core">
+      <HintPath>C:\Users\delig\AppData\Local\Programs\3F Browser\CefSharp.Core.dll</HintPath>
+    </Reference>
+    <Reference Include="CefSharp.Core.Runtime">
+      <HintPath>C:\Users\delig\AppData\Local\Programs\3F Browser\CefSharp.Core.Runtime.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>

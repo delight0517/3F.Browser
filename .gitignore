@@ -1,0 +1,25 @@
+# Build outputs
+bin/
+obj/
+**/bin/
+**/obj/
+.vs/
+
+# Private recovery evidence and machine coordination must never be published.
+/recovery/
+/task-notes/
+/work/
+/RECOVERY_STATUS.json
+/AGENTS.md
+
+# Local / user secrets & binaries
+*.user
+*.suo
+*.log
+*.db
+*.db-*
+*.exe
+*.dll
+*.pdb
+**/.env
+**/.env.*
