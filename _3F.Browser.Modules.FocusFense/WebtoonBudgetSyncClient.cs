@@ -139,7 +139,7 @@ internal sealed class WebtoonBudgetSyncClient : IDisposable
 			using HttpResponseMessage response = await _http.SendAsync(request, token).ConfigureAwait(continueOnCapturedContext: false);
 			if (!response.IsSuccessStatusCode)
 			{
-				SetStatus($"http-{response.StatusCode}");
+				SetStatus($"http-{(int)response.StatusCode}");
 				return false;
 			}
 			using JsonDocument jsonDocument = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token).ConfigureAwait(continueOnCapturedContext: false));

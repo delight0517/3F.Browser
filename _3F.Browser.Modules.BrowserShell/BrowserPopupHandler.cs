@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Text.RegularExpressions;
 using System.Web;
 using CefSharp;
 using CefSharp.Handler;
@@ -79,15 +80,15 @@ internal sealed class BrowserPopupHandler : LifeSpanHandler
 
 	internal static bool IsFocusFenseSensitivePopupTarget(string? targetUrl)
 	{
-		if (!Uri.TryCreate(targetUrl, UriKind.Absolute, out Uri result) || (!result.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) && !result.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)))
+		if (!Uri.TryCreate(targetUrl, UriKind.Absolute, out Uri result) || (!result.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) && !result.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)) || !string.IsNullOrEmpty(result.UserInfo))
 		{
 			return false;
 		}
-		string host = result.Host;
-		bool num = host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase) || host.Equals("youtu.be", StringComparison.OrdinalIgnoreCase);
+		string host = result.IdnHost.TrimEnd('.').ToLowerInvariant();
+		bool num = host.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase) || host.Equals("youtu.be", StringComparison.OrdinalIgnoreCase) || host.Equals("youtube-nocookie.com", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".youtube-nocookie.com", StringComparison.OrdinalIgnoreCase);
 		bool flag = host.Equals("comic.naver.com", StringComparison.OrdinalIgnoreCase) || host.Equals("webtoon.kakao.com", StringComparison.OrdinalIgnoreCase) || host.Equals("toptoon.com", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".toptoon.com", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".webtoon.naver.com", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".webtoon.kakao.com", StringComparison.OrdinalIgnoreCase);
 		int num2;
-		if ((host.Equals("google.com", StringComparison.OrdinalIgnoreCase) || host.EndsWith(".google.com", StringComparison.OrdinalIgnoreCase)) && result.AbsolutePath.Equals("/search", StringComparison.OrdinalIgnoreCase))
+		if (Regex.IsMatch(host, @"^(?:(?:www|m)\.)?google\.(?:com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$", RegexOptions.CultureInvariant) && Uri.UnescapeDataString(result.AbsolutePath).Equals("/search", StringComparison.OrdinalIgnoreCase))
 		{
 			string text = HttpUtility.ParseQueryString(result.Query).Get("q");
 			num2 = ((text != null && text.Length > 0) ? 1 : 0);

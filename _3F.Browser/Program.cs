@@ -366,6 +366,24 @@ internal static class Program
 		Directory.CreateDirectory(text);
 		try
 		{
+			string purgeRoot = Path.Combine(text, "chromium-purge");
+			string purgeDefault = Path.Combine(purgeRoot, "Profile", "Default");
+			string purgeSessions = Path.Combine(purgeDefault, "Sessions");
+			string purgeNetwork = Path.Combine(purgeDefault, "Network");
+			string purgeThreeFSession = Path.Combine(purgeRoot, "Session");
+			Directory.CreateDirectory(purgeSessions);
+			Directory.CreateDirectory(purgeNetwork);
+			Directory.CreateDirectory(purgeThreeFSession);
+			File.WriteAllText(Path.Combine(purgeSessions, "Session_12345"), "stale-session");
+			File.WriteAllText(Path.Combine(purgeSessions, "Tabs_12345"), "stale-tabs");
+			File.WriteAllText(Path.Combine(purgeDefault, "Current Session"), "legacy");
+			File.WriteAllText(Path.Combine(purgeDefault, "Preferences"), "{\"profile\":{\"exit_type\":\"Crashed\",\"exited_cleanly\":false},\"session\":{\"restore_on_startup\":1}}");
+			File.WriteAllText(Path.Combine(purgeNetwork, "Cookies"), "cookie-sentinel");
+			File.WriteAllText(Path.Combine(purgeThreeFSession, "windows-v1.json"), "{\"schemaVersion\":1,\"windows\":[]}");
+			ChromiumSessionRestoreBlocker.PurgeBeforeCefInit(purgeRoot);
+			using JsonDocument purgedPrefs = JsonDocument.Parse(File.ReadAllText(Path.Combine(purgeDefault, "Preferences")));
+			Require(!File.Exists(Path.Combine(purgeSessions, "Session_12345")) && !File.Exists(Path.Combine(purgeSessions, "Tabs_12345")) && !File.Exists(Path.Combine(purgeDefault, "Current Session")) && File.ReadAllText(Path.Combine(purgeNetwork, "Cookies")) == "cookie-sentinel" && File.ReadAllText(Path.Combine(purgeThreeFSession, "windows-v1.json")) == "{\"schemaVersion\":1,\"windows\":[]}" && purgedPrefs.RootElement.GetProperty("profile").GetProperty("exit_type").GetString() == "Normal" && purgedPrefs.RootElement.GetProperty("profile").GetProperty("exited_cleanly").GetBoolean() && purgedPrefs.RootElement.GetProperty("session").GetProperty("restore_on_startup").GetInt32() == 1, "Chromium session-restore purge removes Chromium Session/Tabs and sets Normal exit without forcing restore_on_startup=5 while preserving cookies and 3F window sessions");
+			Require(BrowserPopupHandler.IsFocusFenseSensitivePopupTarget("https://www.youtube-nocookie.com/embed/abc") && BrowserPopupHandler.IsFocusFenseSensitivePopupTarget("https://www.google.co.kr/search?q=test") && !BrowserPopupHandler.IsFocusFenseSensitivePopupTarget("https://accounts.google.com/"), "popup sensitive guard covers youtube-nocookie and regional Google search while allowing Google accounts");
 			string text2 = "chrome-extension://jihaffpcabhjidbhehagcnmmebhmokkp/control.html";
 			Require(FocusFenseDnrControlLoadGuard.IsStaleCompletion("about:blank", text2, registered: true) && !FocusFenseDnrControlLoadGuard.IsStaleCompletion(text2, text2, registered: true) && !FocusFenseDnrControlLoadGuard.IsStaleCompletion("about:blank", text2, registered: false) && !FocusFenseDnrControlLoadGuard.IsStaleCompletion("about:blank", "about:blank", registered: true), "FocusFense DNR control page guard ignores stale completion only while the current main frame remains on the verified extension URL");
 			SitePermissionStore sitePermissionStore = new SitePermissionStore(Path.Combine(text, "site-permissions"));
@@ -1594,6 +1612,7 @@ internal static class Program
 			cefSettings2.CefCommandLineArgs["enable-zero-copy"] = "1";
 			cefSettings2.CefCommandLineArgs["enable-webgl"] = "1";
 			cefSettings2.CefCommandLineArgs["autoplay-policy"] = "no-user-gesture-required";
+			cefSettings2.CefCommandLineArgs["no-startup-window"] = "1";
 			CefSharpSettings.RuntimeStyle = CefRuntimeStyle.Chrome;
 			QaLog("CEF windowed runtime style configured=Chrome; extension/API behavior requires candidate verification");
 			if ((downloadResumeSmoke || downloadInterruptSmoke || downloadManualInterruptedResumeSmoke) && !externalDownloadResumeSmoke)
@@ -1619,9 +1638,11 @@ internal static class Program
 			QaLog($"CEF registered startup extensions count={readOnlyList.Count}; FocusFense DNR retained={cefSettings2.CefCommandLineArgs["load-extension"].Contains(FocusFenseDnrController.ExtensionDirectory, StringComparison.OrdinalIgnoreCase)}");
 			Directory.CreateDirectory(Path.GetDirectoryName(cefSettings2.LogFile));
 			QaLog($"CEF initialize begin subprocess={cefSettings2.BrowserSubprocessPath} cache={cefSettings2.CachePath} focusFenseDnrExtensionSha256={value4}");
+			ChromiumSessionRestoreBlocker.PurgeBeforeCefInit(text);
 			Cef.EnableWaitForBrowsersToClose();
 			QaLog("CEF browser-close draining enabled before initialize");
-			if (!Cef.Initialize((CefSettingsBase)cefSettings2, performDependencyCheck: true, (IBrowserProcessHandler)null))
+			using ThreeFBrowserProcessHandler browserProcessHandler = new ThreeFBrowserProcessHandler();
+			if (!Cef.Initialize((CefSettingsBase)cefSettings2, performDependencyCheck: true, browserProcessHandler))
 			{
 				QaLog("CEF initialize returned false");
 				return 2;
@@ -1902,7 +1923,20 @@ internal static class Program
 					}
 				};
 			}
-			Application.Run(mainForm);
+			UnmanagedChromiumWindowGuard? chromiumWindowGuard = (!IsQa(args) ? new UnmanagedChromiumWindowGuard(text) : null);
+			if (chromiumWindowGuard != null)
+			{
+				mainForm.Shown += delegate { chromiumWindowGuard.Start(); };
+				mainForm.FormClosed += delegate { chromiumWindowGuard.Dispose(); };
+			}
+			try
+			{
+				Application.Run(mainForm);
+			}
+			finally
+			{
+				chromiumWindowGuard?.Dispose();
+			}
 			QaLog("main message loop exited");
 			if (uiSmokeCompletion != null && !uiSmokeCompletion.Task.IsCompleted)
 			{
@@ -1916,6 +1950,7 @@ internal static class Program
 			Cef.WaitForBrowsersToClose();
 			QaLog("CEF browser close callbacks drained; shutdown begin");
 			Cef.Shutdown();
+			ChromiumSessionRestoreBlocker.PurgeBeforeCefInit(text);
 			if (downloadSmoke)
 			{
 				Dictionary<string, string> dictionary = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
