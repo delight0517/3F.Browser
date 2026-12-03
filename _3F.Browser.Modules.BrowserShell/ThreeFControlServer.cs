@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Pipes;
 using System.Security.Cryptography;
@@ -21,9 +22,44 @@ internal sealed class ThreeFControlServer : IDisposable
 		PropertyNameCaseInsensitive = true
 	};
 
+	private static readonly string[] SupportedOperations = new[]
+	{
+		"status",
+		"capabilities",
+		"navigate",
+		"new_tab",
+		"switch_tab",
+		"close",
+		"back",
+		"forward",
+		"reload",
+		"wait",
+		"screenshot",
+		"read",
+		"aria",
+		"act",
+		"eval",
+		"cdp",
+		"cookies_get",
+		"cookies_set",
+		"cookies_clear",
+		"inject_draft",
+		"passkey_enable",
+		"passkey_sync",
+		"passkey_list",
+		"passkey_delete",
+		"vault_list",
+		"vault_save",
+		"vault_delete",
+		"vault_totp",
+		"auto_login"
+	};
+
 	private readonly MainForm _form;
 
 	private readonly string _dataRoot;
+
+	private readonly ThreeFAuthVault _vault;
 
 	private readonly byte[] _token = RandomNumberGenerator.GetBytes(32);
 
@@ -40,6 +76,7 @@ internal sealed class ThreeFControlServer : IDisposable
 		_form = form;
 		_dataRoot = Path.GetFullPath(dataRoot);
 		_pipeName = ThreeFPipeIdentity.Resolve(_dataRoot);
+		_vault = new ThreeFAuthVault(_dataRoot);
 	}
 
 	public void Start()
@@ -134,7 +171,7 @@ internal sealed class ThreeFControlServer : IDisposable
 			NamedPipeServerStream pipe = null;
 			try
 			{
-				pipe = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 16384, 16384);
+				pipe = new NamedPipeServerStream(_pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly, 65536, 65536);
 				contentionReported = false;
 				Program.QaLog("Only Chat named-pipe instance ready");
 				await pipe.WaitForConnectionAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
@@ -198,13 +235,13 @@ internal sealed class ThreeFControlServer : IDisposable
 	{
 		using (pipe)
 		{
-			using StreamReader reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, 4096, leaveOpen: true);
-			using StreamWriter writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), 4096, leaveOpen: true)
+			using StreamReader reader = new StreamReader(pipe, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, 8192, leaveOpen: true);
+			using StreamWriter writer = new StreamWriter(pipe, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), 8192, leaveOpen: true)
 			{
 				AutoFlush = true
 			};
 			string text = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-			if (text == null || text.Length > 65536)
+			if (text == null || text.Length > 1048576)
 			{
 				return;
 			}
@@ -222,7 +259,7 @@ internal sealed class ThreeFControlServer : IDisposable
 				Program.QaLog("Only Chat request completed operation=" + request.Operation);
 				await writer.WriteLineAsync(JsonSerializer.Serialize(new ThreeFControlResponse(Ok: true, null, data), JsonOptions)).ConfigureAwait(continueOnCapturedContext: false);
 			}
-			catch (Exception ex) when (((ex is InvalidOperationException || ex is ArgumentException || ex is IOException || ex is InvalidDataException || ex is TimeoutException) ? 1 : 0) != 0)
+			catch (Exception ex) when (((ex is InvalidOperationException || ex is ArgumentException || ex is IOException || ex is InvalidDataException || ex is TimeoutException || ex is JsonException || ex is NotSupportedException) ? 1 : 0) != 0)
 			{
 				Program.QaLog("Only Chat request failed operation=" + request.Operation + " type=" + ex.GetType().Name);
 				await writer.WriteLineAsync(JsonSerializer.Serialize(new ThreeFControlResponse(Ok: false, ex.Message), JsonOptions)).ConfigureAwait(continueOnCapturedContext: false);
@@ -244,16 +281,116 @@ internal sealed class ThreeFControlServer : IDisposable
 
 	private Task<object?> DispatchAsync(ThreeFControlRequest request)
 	{
-		return request.Operation switch
+		string op = (request.Operation ?? string.Empty).Trim().ToLowerInvariant();
+		return op switch
 		{
-			"status" => Task.FromResult((object)_form.GetControlStatus()), 
-			"navigate" => NavigateAsync(request.Url, request.TabId), 
-			"close" => CloseAsync(request.TabId), 
-			"read" => ReadAsync(request.TabId), 
-			"aria" => AriaAsync(request.TabId), 
-			"act" => ActAsync(request.Action, request.TabId), 
-			_ => throw new ArgumentException("Unknown 3F browser operation."), 
+			"status" => Task.FromResult((object?)_form.GetControlStatus()),
+			"capabilities" => Task.FromResult((object?)new
+			{
+				protocolVersion = 2,
+				server = "3F.Browser",
+				operations = SupportedOperations,
+				vaultReady = true
+			}),
+			"navigate" => NavigateAsync(request.Url ?? GetStringParam(request.Params, "url"), request.TabId ?? GetStringParam(request.Params, "tabId")),
+			"new_tab" => NewTabAsync(request),
+			"switch_tab" => SwitchTabAsync(request.TabId ?? GetStringParam(request.Params, "tabId") ?? throw new ArgumentException("tabId is required.")),
+			"close" => CloseAsync(request.TabId ?? GetStringParam(request.Params, "tabId")),
+			"back" or "forward" or "reload" => HistoryAsync(op, request.TabId ?? GetStringParam(request.Params, "tabId")),
+			"wait" => _form.WaitControlPageAsync(
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				GetStringParam(request.Params, "selector"),
+				GetStringParam(request.Params, "text"),
+				GetStringParam(request.Params, "urlContains"),
+				GetIntParam(request.Params, "timeoutMs", 15000)),
+			"screenshot" => _form.CaptureControlScreenshotAsync(
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				GetStringParam(request.Params, "format") ?? "png",
+				GetBoolParam(request.Params, "fullPage", false),
+				GetIntParam(request.Params, "quality", 85)),
+			"read" => ReadAsync(request.TabId ?? GetStringParam(request.Params, "tabId")),
+			"aria" => AriaAsync(request.TabId ?? GetStringParam(request.Params, "tabId")),
+			"act" => ActAsync(request.Action ?? GetStringParam(request.Params, "action"), request.TabId ?? GetStringParam(request.Params, "tabId")),
+			"eval" => _form.EvaluateControlScriptAsync(
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				GetStringParam(request.Params, "expression") ?? throw new ArgumentException("expression is required."),
+				GetBoolParam(request.Params, "awaitPromise", true)),
+			"cdp" => _form.ExecuteControlCdpAsync(
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				GetStringParam(request.Params, "method") ?? throw new ArgumentException("CDP method is required."),
+				GetObjectParam(request.Params, "params")),
+			"cookies_get" or "cookies_set" or "cookies_clear" => _form.ManageControlCookiesAsync(
+				op,
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				request.Params),
+			"inject_draft" => InjectDraftAsync(request),
+			"passkey_enable" => _form.EnableControlPasskeyAsync(
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				_vault,
+				GetStringParam(request.Params, "rpId")),
+			"passkey_sync" => _form.SyncControlPasskeyAsync(
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				_vault),
+			"passkey_list" => Task.FromResult((object?)new
+			{
+				passkeys = _vault.ListPasskeys(GetStringParam(request.Params, "rpId"))
+			}),
+			"passkey_delete" => _form.DeleteControlPasskeyAsync(
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				_vault,
+				GetStringParam(request.Params, "credentialId") ?? throw new ArgumentException("credentialId is required.")),
+			"vault_list" => Task.FromResult((object?)new
+			{
+				credentials = _vault.ListCredentials(GetStringParam(request.Params, "origin") ?? GetStringParam(request.Params, "host"))
+			}),
+			"vault_save" => Task.FromResult((object?)_vault.SaveCredential(
+				GetStringParam(request.Params, "origin") ?? request.Url ?? throw new ArgumentException("origin is required."),
+				GetStringParam(request.Params, "username") ?? string.Empty,
+				GetOptionalStringParam(request.Params, "password"),
+				GetOptionalStringParam(request.Params, "totpSecret"),
+				GetOptionalStringParam(request.Params, "label"),
+				GetOptionalStringParam(request.Params, "notes"),
+				GetOptionalStringParam(request.Params, "id"))),
+			"vault_delete" => Task.FromResult((object?)new
+			{
+				deletedCount = _vault.DeleteCredential(GetStringParam(request.Params, "id") ?? GetStringParam(request.Params, "origin") ?? throw new ArgumentException("id or origin is required."))
+			}),
+			"vault_totp" => Task.FromResult((object?)_vault.GenerateTotpForCredential(
+				GetStringParam(request.Params, "id") ?? GetStringParam(request.Params, "origin") ?? GetStringParam(request.Params, "label") ?? throw new ArgumentException("id, label, or origin is required."))),
+			"auto_login" => _form.AutoLoginControlTabAsync(
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				_vault,
+				GetStringParam(request.Params, "id") ?? GetStringParam(request.Params, "label"),
+				GetBoolParam(request.Params, "submit", true),
+				GetBoolParam(request.Params, "enablePasskey", true)),
+			_ => throw new ArgumentException("Unknown 3F browser operation."),
 		};
+	}
+
+	private async Task<object?> SwitchTabAsync(string tabId)
+	{
+		return await _form.SwitchControlTabAsync(tabId).ConfigureAwait(continueOnCapturedContext: true);
+	}
+
+	private async Task<object?> HistoryAsync(string op, string? tabId)
+	{
+		return await _form.NavigateHistoryControlTabAsync(op, tabId).ConfigureAwait(continueOnCapturedContext: true);
+	}
+
+	private async Task<object?> NewTabAsync(ThreeFControlRequest request)
+	{
+		string? url = request.Url ?? GetStringParam(request.Params, "url");
+		if (!string.IsNullOrWhiteSpace(url))
+		{
+			if (!Uri.TryCreate(url, UriKind.Absolute, out Uri? parsed) || (parsed.Scheme != "http" && parsed.Scheme != "https"))
+			{
+				throw new ArgumentException("Only absolute HTTP/HTTPS URLs are supported.");
+			}
+			url = parsed.AbsoluteUri;
+		}
+		bool activate = GetBoolParam(request.Params, "activate", false);
+		bool agentOwned = GetBoolParam(request.Params, "agentOwned", !activate);
+		return await _form.NewControlTabAsync(url, activate, agentOwned).ConfigureAwait(continueOnCapturedContext: true);
 	}
 
 	private async Task<object?> NavigateAsync(string? value, string? tabId)
@@ -293,6 +430,62 @@ internal sealed class ThreeFControlServer : IDisposable
 		return await _form.ActControlPageAsync(action ?? "", tabId).ConfigureAwait(continueOnCapturedContext: true);
 	}
 
+	private async Task<object?> InjectDraftAsync(ThreeFControlRequest request)
+	{
+		string platform = string.IsNullOrWhiteSpace(request.Platform) ? "brunch" : request.Platform.Trim().ToLowerInvariant();
+		return await _form.InjectPublishDraftAsync(platform, request.Url, request.Title ?? string.Empty, request.Subtitle ?? string.Empty, request.Body ?? string.Empty).ConfigureAwait(continueOnCapturedContext: true);
+	}
+
+	private static string? GetStringParam(JsonElement? element, string name)
+	{
+		if (element is { ValueKind: JsonValueKind.Object } obj && obj.TryGetProperty(name, out JsonElement prop) && prop.ValueKind == JsonValueKind.String)
+		{
+			string? val = prop.GetString();
+			return string.IsNullOrWhiteSpace(val) ? null : val;
+		}
+		return null;
+	}
+
+	private static string? GetOptionalStringParam(JsonElement? element, string name)
+	{
+		if (element is { ValueKind: JsonValueKind.Object } obj && obj.TryGetProperty(name, out JsonElement prop))
+		{
+			if (prop.ValueKind == JsonValueKind.String)
+			{
+				return prop.GetString();
+			}
+		}
+		return null;
+	}
+
+	private static bool GetBoolParam(JsonElement? element, string name, bool defaultValue)
+	{
+		if (element is { ValueKind: JsonValueKind.Object } obj && obj.TryGetProperty(name, out JsonElement prop))
+		{
+			if (prop.ValueKind == JsonValueKind.True) return true;
+			if (prop.ValueKind == JsonValueKind.False) return false;
+		}
+		return defaultValue;
+	}
+
+	private static int GetIntParam(JsonElement? element, string name, int defaultValue)
+	{
+		if (element is { ValueKind: JsonValueKind.Object } obj && obj.TryGetProperty(name, out JsonElement prop) && prop.TryGetInt32(out int val))
+		{
+			return val;
+		}
+		return defaultValue;
+	}
+
+	private static JsonElement? GetObjectParam(JsonElement? element, string name)
+	{
+		if (element is { ValueKind: JsonValueKind.Object } obj && obj.TryGetProperty(name, out JsonElement prop) && prop.ValueKind == JsonValueKind.Object)
+		{
+			return prop;
+		}
+		return null;
+	}
+
 	private Task<T> OnUiAsync<T>(Func<Task<T>> action, CancellationToken cancellationToken)
 	{
 		Func<Task<T>> action2 = action;
@@ -313,7 +506,7 @@ internal sealed class ThreeFControlServer : IDisposable
 				completion.TrySetException(exception);
 			}
 		});
-		return completion.Task.WaitAsync(TimeSpan.FromSeconds(30.0), cancellationToken);
+		return completion.Task.WaitAsync(TimeSpan.FromSeconds(45.0), cancellationToken);
 	}
 
 	public void Dispose()

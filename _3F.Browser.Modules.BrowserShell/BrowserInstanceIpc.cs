@@ -16,6 +16,19 @@ internal static class BrowserInstanceIpc
 		return "3F.Browser.IPC." + hash;
 	}
 
+	public const string AppLaunchPrefix = "__3F_APP__|";
+
+	public static string EncodeAppLaunchPayload(string? appUrl, string? appId, string? appName)
+	{
+		return string.Join("|", new[]
+		{
+			"__3F_APP__",
+			appUrl ?? string.Empty,
+			appId ?? string.Empty,
+			appName ?? string.Empty
+		});
+	}
+
 	public static bool TrySendUrlToRunningInstance(string? url, string dataRoot, int timeoutMs = 1500)
 	{
 		try
@@ -79,7 +92,18 @@ internal static class BrowserInstanceIpc
 						await writer.FlushAsync(_cts.Token).ConfigureAwait(false);
 
 						string? targetUrl = string.IsNullOrWhiteSpace(line) ? null : line.Trim();
-						_mainForm.OpenExternalUrl(targetUrl);
+						if (targetUrl != null && targetUrl.StartsWith(AppLaunchPrefix, StringComparison.Ordinal))
+						{
+							string[] parts = targetUrl.Split('|');
+							string? appUrl = parts.Length > 1 ? parts[1] : null;
+							string? appId = parts.Length > 2 ? parts[2] : null;
+							string? appName = parts.Length > 3 ? parts[3] : null;
+							_mainForm.OpenWebAppWindow(appUrl, appId, appName);
+						}
+						else
+						{
+							_mainForm.OpenExternalUrl(targetUrl);
+						}
 					}
 				}
 				catch (OperationCanceledException)

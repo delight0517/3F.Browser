@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Text;
 using _3F.Browser.Modules.Search;
 
 namespace _3F.Browser.Modules.BrowserShell;
@@ -33,6 +34,6 @@ internal static class AddressBarNavigationRequest
 		{
 			return result2.AbsoluteUri;
 		}
-		return SearchProviderCatalog.Resolve(searchProvider).CreateSearchUri(text);
+		return SearchProviderCatalog.Resolve(searchProvider).CreateSearchUri(text.Normalize(NormalizationForm.FormKC));
 	}
 }

@@ -783,6 +783,7 @@ internal static class Program
 				Require(AccessibleColor.ContrastRatio(AccessibleColor.ForegroundFor(color3), color3) >= 4.5, "text contrast remains AA across gray accent range " + k);
 			}
 			Require(FocusFenseRuleAdapter.HostMatches("sub.example.com", "example.com") && !FocusFenseRuleAdapter.HostMatches("notexample.com", "example.com") && FocusFenseRuleAdapter.HostMatches("192.0.2.1", "192.0.2.1") && !FocusFenseRuleAdapter.HostMatches("192.0.2.10", "192.0.2.1") && FocusFenseRuleAdapter.HostMatches("2001:db8::1", "2001:0db8::1") && FocusFenseRuleAdapter.NormalizeDomain("kyadong*.top") == "kyadong*.top" && FocusFenseRuleAdapter.HostMatches("kyadong22.top", "kyadong*.top") && FocusFenseRuleAdapter.HostMatches("www.kyadong123.top", "kyadong*.top") && FocusFenseRuleAdapter.HostMatches("m.www.kyadong007.top", "kyadong*.top") && !FocusFenseRuleAdapter.HostMatches("evilkyadong22.top", "kyadong*.top") && !FocusFenseRuleAdapter.HostMatches("kyadong22.top.example.org", "kyadong*.top") && !FocusFenseRuleAdapter.HostMatches("kyadong22.org", "kyadong*.top"), "domain/IP/wildcard rule matching boundaries");
+			RunWildcardBlockChecks();
 			string downloadsRoot = Path.Combine(text, "Downloads");
 			Directory.CreateDirectory(downloadsRoot);
 			string text21 = BrowserDownloadHandler.SanitizeFileName("..\\..\\escape?.txt");
@@ -1020,6 +1021,151 @@ internal static class Program
 		}
 	}
 
+	private static void RunWildcardBlockChecks(bool includeUiDialogs = false, string? tempProfileRoot = null)
+	{
+		static void Assert(bool condition, string message)
+		{
+			QaLog($"wildcard assertion result={condition} scenario={message}");
+			if (!condition)
+			{
+				throw new InvalidDataException("Wildcard block QA failed: " + message);
+			}
+		}
+
+		Assert(!WildcardBlockRule.TryCreate("yandong", matchTitle: false, matchUrl: false, out _, out string? noOptErr)
+			&& !string.IsNullOrWhiteSpace(noOptErr),
+			"wildcard block rejects selecting zero checkboxes");
+		Assert(!WildcardBlockRule.TryCreate("", true, true, out _, out _)
+			&& !WildcardBlockRule.TryCreate("a", true, true, out _, out _)
+			&& !WildcardBlockRule.TryCreate("*a*", true, true, out _, out _),
+			"wildcard block rejects empty or single-character patterns");
+
+		Assert(WildcardBlockRule.TryCreate("*YanDong*", true, true, out WildcardBlockRule? bothRule, out _)
+			&& bothRule != null
+			&& bothRule.Pattern == "yandong"
+			&& bothRule.ToKeywordValue() == "wc:both:yandong",
+			"wildcard both-options rule strips outer wildcards and encodes wc:both:");
+		Assert(WildcardBlockRule.TryCreate("yan*dong", true, false, out WildcardBlockRule? titleRule, out _)
+			&& titleRule != null
+			&& titleRule.MatchTitle
+			&& !titleRule.MatchUrl
+			&& titleRule.ToKeywordValue() == "wc:title:yan*dong",
+			"wildcard title-only rule encodes wc:title:");
+		Assert(WildcardBlockRule.TryCreate("yandong123", false, true, out WildcardBlockRule? urlRule, out _)
+			&& urlRule != null
+			&& !urlRule.MatchTitle
+			&& urlRule.MatchUrl
+			&& urlRule.ToKeywordValue() == "wc:url:yandong123",
+			"wildcard url-only rule encodes wc:url:");
+
+		Assert(WildcardBlockRule.TryParseKeyword("WC:TITLE:yandong", out WildcardBlockRule? parsedTitle)
+			&& parsedTitle != null && parsedTitle.MatchTitle && !parsedTitle.MatchUrl && parsedTitle.Pattern == "yandong"
+			&& !WildcardBlockRule.TryParseKeyword("plainkeyword", out _),
+			"wildcard keyword parser round-trips wc: prefixes only");
+		Assert(WildcardBlockRule.SuggestPatternFromUrl("https://www.yandong123.com/watch?v=1") == "yandong123"
+			&& WildcardBlockRule.SuggestPatternFromUrl("https://sub.yandong.co.kr/path") == "yandong",
+			"wildcard URL suggestion extracts primary host label");
+
+		Assert(titleRule.MatchesTitle("테스트 YanDong 검색 결과")
+			&& !titleRule.MatchesUrl("https://yandong.com/page"),
+			"title-only rule matches title and does not match URL");
+		Assert(urlRule.MatchesUrl("https://sub.yandong123.com/video")
+			&& urlRule.MatchesUrl("https://example.com/?q=%79%61%6e%64%6f%6e%67%31%32%33")
+			&& !urlRule.MatchesTitle("yandong123 제목"),
+			"url-only rule matches raw or percent-encoded URLs and does not match title");
+
+		string snapshotJson = JsonSerializer.Serialize(new
+		{
+			ok = true,
+			data = new
+			{
+				blockedDomains = Array.Empty<string>(),
+				keywords = new[] { "normalterm", "wc:title:secretword", "wc:url:badsite", "wc:both:yandong" },
+				blockedYoutubeVideoIds = Array.Empty<string>(),
+				blockedYoutubeHandles = Array.Empty<string>(),
+				blockedYoutubeChannelIds = Array.Empty<string>(),
+				protectionEnabled = true,
+				forceSafeSearch = false,
+				hideSerp = false,
+				hideYoutubeResults = false,
+				hideYtHomeFeed = false,
+				updatedAtMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+				rulesRevision = new string('a', 64),
+				port = 17361
+			}
+		});
+		using FocusFenseRuleAdapter adapter = new FocusFenseRuleAdapter(
+			autoRefresh: false,
+			snapshotReader: _ => Task.FromResult(snapshotJson),
+			acknowledgeReceipt: false);
+		adapter.RefreshNowAsync().GetAwaiter().GetResult();
+
+		Assert(adapter.WildcardRules.Count == 3, "adapter parses all three wildcard rules cleanly");
+		Assert(adapter.IsBlocked(new Uri("https://example.com/badsite/page"))
+			&& adapter.IsBlocked(new Uri("https://example.com/yandong/page"))
+			&& !adapter.IsBlocked(new Uri("https://example.com/secretword/page")),
+			"adapter blocks MatchUrl wildcard patterns without blocking title-only patterns");
+		Assert(adapter.IsHistoryHidden("숨겨질 secretword 제목", "https://clean.example/1")
+			&& adapter.IsHistoryHidden("깨끗한 제목", "https://badsite.example/1")
+			&& !adapter.IsHistoryHidden("깨끗한 제목", "https://clean.example/secretword"),
+			"adapter enforces MatchTitle and MatchUrl history hiding isolation");
+
+		string? filterScript = adapter.CreateResultFilterScript(new Uri("https://www.google.com/search?q=test"));
+		Assert(!string.IsNullOrEmpty(filterScript)
+			&& filterScript.Contains("wildcardRules", StringComparison.Ordinal)
+			&& filterScript.Contains("yandong", StringComparison.Ordinal)
+			&& filterScript.Contains("wildcardTitleRules", StringComparison.Ordinal)
+			&& filterScript.Contains("wildcardUrlHits", StringComparison.Ordinal),
+			"adapter emits wildcardRules payload into result-filter script");
+
+		(bool okTrue, string _) = FocusFenseWildcardBlockClient.ParseCliResult(0, "{\"ok\":true}", "");
+		(bool okFail, string errMsg) = FocusFenseWildcardBlockClient.ParseCliResult(2, "{\"ok\":false,\"error\":\"denied\"}", "");
+		Assert(okTrue && !okFail && errMsg.Contains("denied", StringComparison.Ordinal),
+			"wildcard CLI result parser distinguishes success and error JSON");
+
+		if (includeUiDialogs)
+		{
+			Assert(FocusFenseResultFilter.TryReload(out string _)
+				&& FocusFenseResultFilter.LoadedVersion == "1.1.5"
+				&& FocusFenseResultFilter.LoadedHash == "102e82d89ebff1d19a2879b2f8901d4e0629d247c0e47f94dce12a1ecbb32f70",
+				"result-filter page module v1.1.5 loads and hash matches");
+
+			using WildcardBlockDialog dialog = new WildcardBlockDialog("https://www.yandong123.com/watch?v=1", null, adapter.WildcardRules);
+			Assert(dialog.PatternTextForQa == "yandong123"
+				&& dialog.MatchTitleCheckedForQa
+				&& dialog.MatchUrlCheckedForQa
+				&& dialog.ConfirmEnabledForQa
+				&& dialog.ActiveRuleCountForQa == 3,
+				"wildcard dialog seeds host pattern and lists active rules");
+			dialog.MatchTitleCheckedForQa = false;
+			dialog.MatchUrlCheckedForQa = false;
+			Assert(!dialog.ConfirmEnabledForQa, "wildcard dialog disables Confirm when zero checkboxes checked");
+			dialog.MatchTitleCheckedForQa = true;
+			Assert(dialog.ConfirmEnabledForQa, "wildcard dialog enables Confirm with Title-only checkbox");
+			dialog.MatchTitleCheckedForQa = false;
+			dialog.MatchUrlCheckedForQa = true;
+			Assert(dialog.ConfirmEnabledForQa, "wildcard dialog enables Confirm with URL-only checkbox");
+
+			if (!string.IsNullOrWhiteSpace(tempProfileRoot))
+			{
+				BrowserLibraryStore filteredStore = new BrowserLibraryStore(tempProfileRoot);
+				filteredStore.RecordVisit("공개 페이지", "https://safe.example/page");
+				filteredStore.RecordVisit("숨겨진 secretword 제목", "https://other.example/ok");
+				filteredStore.RecordVisit("일반 제목", "https://badsite.example/video");
+				using BrowserLibraryDialog historyDialog = new BrowserLibraryDialog(
+					filteredStore,
+					history: true,
+					currentTitle: null,
+					currentUrl: null,
+					navigate: _ => { },
+					historyFilter: entry => !adapter.IsHistoryHidden(entry.Title, entry.Url));
+				Assert(historyDialog.ListedItemCountForQa == 1,
+					"history dialog hides entries matching MatchTitle or MatchUrl wildcard rules");
+				filteredStore.ClearHistory();
+			}
+		}
+	}
+
 	internal static IPermissionPromptCallback CreatePermissionCallback(out PermissionPromptCallbackProbe probe)
 	{
 		IPermissionPromptCallback permissionPromptCallback = DispatchProxy.Create<IPermissionPromptCallback, PermissionPromptCallbackProbe>();
@@ -1165,6 +1311,34 @@ internal static class Program
 				bool num4 = BrowserWindowSessionStore.Save(text, new _003C_003Ez__ReadOnlyArray<BrowserWindowSessionStore.Window>(new BrowserWindowSessionStore.Window[2] { window, window2 }), window2.Id);
 				Console.WriteLine(num4 ? "Disposable multi-window session seed written." : "Disposable multi-window session seed rejected.");
 				return (!num4) ? 72 : 0;
+			}
+			if (args.Contains<string>("--qa-webapp-lockdown-smoke", StringComparer.OrdinalIgnoreCase))
+			{
+				WebAppSpec ytMusic = WebAppInstaller.CreateSpec("https://music.youtube.com/", "YouTube Music");
+				bool ok =
+					ytMusic.IsTopLevelNavigationAllowed("https://music.youtube.com/")
+					&& ytMusic.IsTopLevelNavigationAllowed("https://music.youtube.com/watch?v=test")
+					&& ytMusic.IsTopLevelNavigationAllowed("https://accounts.google.com/ServiceLogin")
+					&& ytMusic.IsTopLevelNavigationAllowed("https://accounts.youtube.com/")
+					&& !ytMusic.IsTopLevelNavigationAllowed("https://www.youtube.com/")
+					&& !ytMusic.IsTopLevelNavigationAllowed("https://www.youtube.com/watch?v=aqz-KE-bpKQ")
+					&& !ytMusic.IsTopLevelNavigationAllowed("https://m.youtube.com/")
+					&& !ytMusic.IsTopLevelNavigationAllowed("https://youtu.be/aqz-KE-bpKQ")
+					&& !ytMusic.IsTopLevelNavigationAllowed("https://studio.youtube.com/")
+					&& !ytMusic.IsTopLevelNavigationAllowed("https://www.google.com/")
+					&& !ytMusic.IsTopLevelNavigationAllowed("https://naver.com/")
+					&& !ytMusic.IsTopLevelNavigationAllowed("chrome://settings")
+					&& !ytMusic.IsTopLevelNavigationAllowed("devtools://devtools")
+					&& !ytMusic.IsTopLevelNavigationAllowed("file:///C:/Windows/win.ini")
+					&& !ytMusic.IsTopLevelNavigationAllowed("javascript:alert(1)")
+					&& ExternalProtocolLauncher.IsExternalProtocol("microsoft-edge:https://www.youtube.com", out _)
+					&& ytMusic.IsSubresourceAllowed("https://i.ytimg.com/vi/abc/hqdefault.jpg")
+					&& ytMusic.IsSubresourceAllowed("https://rr1---sn.googlevideo.com/videoplayback")
+					&& !ytMusic.IsSubresourceAllowed("https://www.youtube.com/embed/abc")
+					&& !ytMusic.IsSubresourceAllowed("devtools://devtools/bundled/inspector.html")
+					&& !ytMusic.IsSubresourceAllowed("chrome://settings");
+				Console.WriteLine(ok ? "WEBAPP_LOCKDOWN_SMOKE=PASS" : "WEBAPP_LOCKDOWN_SMOKE=FAIL");
+				return ok ? 0 : 91;
 			}
 			QaLog("application configuration begin");
 			if (args.Contains<string>("--check-cef-init", StringComparer.OrdinalIgnoreCase))
@@ -1431,7 +1605,16 @@ internal static class Program
 					{
 						return 10;
 					}
-					Console.WriteLine("3F source check OK; appearance, new-tab render, safe-search rewrites, IP rule matching, and isolated history/bookmark persistence passed.");
+					RunWildcardBlockChecks(includeUiDialogs: true, tempProfileRoot: text4);
+					if (_3F.Browser.Modules.BrowserShell.CaptionDragPanel.NativeDragVersion() != 1u)
+					{
+						throw new InvalidOperationException("threef_drag_host.dll version check failed.");
+					}
+					if (_3F.Browser.Modules.BrowserShell.CaptionDragPanel.BeginCaptionDrag(IntPtr.Zero))
+					{
+						throw new InvalidOperationException("threef_begin_caption_drag(0) should return false.");
+					}
+					Console.WriteLine("3F source check OK; appearance, new-tab render, safe-search rewrites, IP rule matching, wildcard blocking, and isolated history/bookmark persistence passed.");
 					return 0;
 				}
 				finally
@@ -1598,7 +1781,15 @@ internal static class Program
 				throw new ArgumentException("--qa-module-hot-reload-only requires an isolated QA profile and cannot be combined with another smoke mode.");
 			}
 			using QaExtensionStartupFixture qaExtensionStartupFixture = (extensionStartupSmoke ? QaExtensionStartupFixture.Create(text) : null);
-			string initialUrl = (extensionStartupSmoke ? qaExtensionStartupFixture.Url : ((flag14 || noActivateQa) ? null : (youtubeMeterDisplaySmoke ? "https://www.youtube.com/watch?v=aqz-KE-bpKQ" : BrowserLaunchRequest.Resolve(args))));
+			WebAppLaunchOptions appLaunch = BrowserLaunchRequest.ResolveAppOptions(args);
+			if (!string.IsNullOrWhiteSpace(appLaunch.InstallAppUrl))
+			{
+				(WebAppSpec installedSpec, string desktopLnk, string startLnk) = WebAppInstaller.InstallWebApp(text, appLaunch.InstallAppUrl, appLaunch.AppName, appLaunch.AppId);
+				Console.WriteLine($"INSTALLED_APP id={installedSpec.Id} name={installedSpec.Name} desktop={desktopLnk} start={startLnk}");
+				return 0;
+			}
+			WebAppSpec? initialAppSpec = appLaunch.IsAppMode ? WebAppInstaller.TryLoadSpec(text, appLaunch.AppId, appLaunch.AppUrl, appLaunch.AppName) : null;
+			string initialUrl = (extensionStartupSmoke ? qaExtensionStartupFixture.Url : ((flag14 || noActivateQa) ? null : (youtubeMeterDisplaySmoke ? "https://www.youtube.com/watch?v=aqz-KE-bpKQ" : (initialAppSpec?.StartUrl ?? BrowserLaunchRequest.Resolve(args)))));
 			Directory.CreateDirectory(text);
 			QaLog("single-instance check begin");
 			string name = (IsQa(args) ? ("Local\\3F.Browser.QA." + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).Substring(0, 12)) : "Local\\3F.Browser.SingleInstance");
@@ -1606,24 +1797,29 @@ internal static class Program
 			if (!createdNew)
 			{
 				QaLog("single-instance mutex already held; attempting IPC forward");
-				string? targetUrl = (extensionStartupSmoke ? null : ((flag14 || noActivateQa) ? null : BrowserLaunchRequest.Resolve(args)));
+				string? targetUrl = appLaunch.IsAppMode
+					? BrowserInstanceIpc.EncodeAppLaunchPayload(initialAppSpec?.StartUrl ?? appLaunch.AppUrl, initialAppSpec?.Id ?? appLaunch.AppId, initialAppSpec?.Name ?? appLaunch.AppName)
+					: (extensionStartupSmoke ? null : ((flag14 || noActivateQa) ? null : BrowserLaunchRequest.Resolve(args)));
 				bool forwarded = BrowserInstanceIpc.TrySendUrlToRunningInstance(targetUrl, text);
 				QaLog($"single-instance IPC forwarded={forwarded}; exiting secondary process");
 				return 0;
 			}
 			QaLog("single-instance acquired");
+			using BrowserStartupIpc? startupIpc = IsQa(args) ? null : BrowserStartupIpc.Start(text);
 			CefSettings cefSettings2 = new CefSettings
 			{
 				CachePath = Path.Combine(text, "Profile", "Cache"),
 				RootCachePath = Path.Combine(text, "Profile"),
 				PersistSessionCookies = true,
+				Locale = "ko",
+				AcceptLanguageList = "ko-KR,ko;q=0.9,en-US;q=0.8",
 				BrowserSubprocessPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "CefSharp.BrowserSubprocess.exe"),
 				LogFile = Path.Combine(text, "Logs", "cef.log"),
 				LogSeverity = LogSeverity.Info
 			};
 			cefSettings2.CefCommandLineArgs["disable-features"] = "MediaRouter";
 			cefSettings2.CefCommandLineArgs["enable-chrome-runtime"] = "1";
-			cefSettings2.CefCommandLineArgs["autoplay-policy"] = "no-user-gesture-required";
+			cefSettings2.CefCommandLineArgs["autoplay-policy"] = IsQa(args) ? "no-user-gesture-required" : "user-gesture-required";
 			cefSettings2.CefCommandLineArgs["no-startup-window"] = "1";
 			cefSettings2.CefCommandLineArgs["enable-webgl"] = "1";
 			cefSettings2.CefCommandLineArgs["ignore-gpu-blocklist"] = "1";
@@ -1726,9 +1922,9 @@ internal static class Program
 			}
 			goto IL_2800;
 			IL_2800:
-			MainForm mainForm = new MainForm(text, initialAppearance, _focusFense, _theme, args.Contains<string>("--qa-onlychat-bridge", StringComparer.OrdinalIgnoreCase), initialUrl, flag14 || noActivateQa || sessionRestoreSmoke || windowSessionRestoreSmoke || ctrlWSmoke || ctrlNSmoke || (popupSmoke && noActivateQa) || downloadCancelSmoke || downloadResumeSmoke || downloadInterruptSmoke || downloadManualInterruptedResumeSmoke || privateWindowSmoke || permissionSmoke, null, toolbarLayoutSmoke || sessionRestoreSmoke || windowSessionRestoreSmoke || ctrlWSmoke || privateWindowSmoke, args.Contains<string>("--qa-youtube-daily-limit", StringComparer.OrdinalIgnoreCase), null, null, youtubeAccountSyncSmoke, ctrlNSmoke || privateWindowSmoke || linkContextMenuSmoke, privateBrowsing: false, linkContextMenuSmoke, permissionSmoke, toolbarLayoutSmoke, youtubeLeaseFlowSmoke, extensionStartupSmoke);
+			MainForm mainForm = new MainForm(text, initialAppearance, _focusFense, _theme, args.Contains<string>("--qa-onlychat-bridge", StringComparer.OrdinalIgnoreCase), initialUrl, flag14 || noActivateQa || sessionRestoreSmoke || windowSessionRestoreSmoke || ctrlWSmoke || ctrlNSmoke || (popupSmoke && noActivateQa) || downloadCancelSmoke || downloadResumeSmoke || downloadInterruptSmoke || downloadManualInterruptedResumeSmoke || privateWindowSmoke || permissionSmoke, null, toolbarLayoutSmoke || sessionRestoreSmoke || windowSessionRestoreSmoke || ctrlWSmoke || privateWindowSmoke, args.Contains<string>("--qa-youtube-daily-limit", StringComparer.OrdinalIgnoreCase), null, null, youtubeAccountSyncSmoke, ctrlNSmoke || privateWindowSmoke || linkContextMenuSmoke, privateBrowsing: false, linkContextMenuSmoke, permissionSmoke, toolbarLayoutSmoke, youtubeLeaseFlowSmoke, extensionStartupSmoke, appSpec: initialAppSpec);
 			_activeMainForm = mainForm;
-			using IDisposable? ipcServer = (IsQa(args) ? null : BrowserInstanceIpc.StartServer(mainForm, text));
+			startupIpc?.Bind(mainForm);
 			mainForm.HandleCreated += delegate
 			{
 				QaLog($"main form handle created hwnd=0x{((IntPtr)mainForm.Handle).ToInt64():X} visible={mainForm.Visible}");

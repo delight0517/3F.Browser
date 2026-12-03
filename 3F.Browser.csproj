@@ -18,6 +18,7 @@
     <Compile Remove="ApplicationConfiguration.cs" />
     <Compile Remove="recovery\**\*.cs" />
     <Compile Remove="work\**\*.cs" />
+    <Compile Remove="task-artifacts\**\*.cs" />
   </ItemGroup>
   <ItemGroup>
     <Reference Include="CefSharp">

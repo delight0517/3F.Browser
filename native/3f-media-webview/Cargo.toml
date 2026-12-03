@@ -1,0 +1,17 @@
+[package]
+name = "threef-media-webview"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "threef_media_webview"
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+webview2-com = "0.39.1"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_WindowsAndMessaging"] }

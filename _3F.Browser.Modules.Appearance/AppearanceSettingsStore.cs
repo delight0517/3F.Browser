@@ -65,6 +65,9 @@ internal static class AppearanceSettingsStore
 
 		[JsonPropertyName("hideYoutubeResultsWhenBudgetExceeded")]
 		public bool? HideYoutubeResultsWhenBudgetExceeded { get; set; }
+
+		[JsonPropertyName("nightMode")]
+		public bool? NightMode { get; set; }
 	}
 
 	public const long MaximumImageBytes = 15728640L;
@@ -135,7 +138,7 @@ internal static class AppearanceSettingsStore
 				}
 				ValidateImage(text3);
 			}
-			return new BrowserAppearance(appearanceFile.AccentHex, appearanceFile.FontFamily, appearanceFile.FontSize, text3, appearanceFile.ShowShortcuts, appearanceFile.ShowWidgets, SearchProviderCatalog.IsKnown(appearanceFile.SearchProvider) ? appearanceFile.SearchProvider : "google", appearanceFile.EnablePageContentScanning, appearanceFile.EnableSearchResultScanning.GetValueOrDefault(true), appearanceFile.EnableYoutubeFeedScanning.GetValueOrDefault(), appearanceFile.HideYoutubeResultsWhenBudgetExceeded.GetValueOrDefault());
+			return new BrowserAppearance(appearanceFile.AccentHex, appearanceFile.FontFamily, appearanceFile.FontSize, text3, appearanceFile.ShowShortcuts, appearanceFile.ShowWidgets, SearchProviderCatalog.IsKnown(appearanceFile.SearchProvider) ? appearanceFile.SearchProvider : "google", appearanceFile.EnablePageContentScanning, appearanceFile.EnableSearchResultScanning.GetValueOrDefault(true), appearanceFile.EnableYoutubeFeedScanning.GetValueOrDefault(), appearanceFile.HideYoutubeResultsWhenBudgetExceeded.GetValueOrDefault(), appearanceFile.NightMode.GetValueOrDefault());
 		}
 		catch (Exception ex) when (((ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is ArgumentException || ex is InvalidDataException || ex is OutOfMemoryException || ex is ExternalException) ? 1 : 0) != 0)
 		{
@@ -171,7 +174,8 @@ internal static class AppearanceSettingsStore
 			EnablePageContentScanning = appearance.EnablePageContentScanning,
 			EnableSearchResultScanning = appearance.EnableSearchResultScanning,
 			EnableYoutubeFeedScanning = appearance.EnableYoutubeFeedScanning,
-			HideYoutubeResultsWhenBudgetExceeded = appearance.HideYoutubeResultsWhenBudgetExceeded
+			HideYoutubeResultsWhenBudgetExceeded = appearance.HideYoutubeResultsWhenBudgetExceeded,
+			NightMode = appearance.NightMode
 		};
 		if (!string.IsNullOrWhiteSpace(appearance.BackgroundImagePath))
 		{

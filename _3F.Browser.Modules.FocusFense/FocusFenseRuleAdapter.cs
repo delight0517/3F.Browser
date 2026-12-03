@@ -49,6 +49,10 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 
 	private string[] _keywords = Array.Empty<string>();
 
+	private WildcardBlockRule[] _wildcardRules = Array.Empty<WildcardBlockRule>();
+
+	private readonly List<(WildcardBlockRule Rule, DateTimeOffset AddedAtUtc)> _localOptimisticWildcardRules = new List<(WildcardBlockRule Rule, DateTimeOffset AddedAtUtc)>();
+
 	private string[] _youtubeStatsExemptTitleKeywords = Array.Empty<string>();
 
 	private HashSet<string> _blockedYoutubeVideos = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -203,6 +207,96 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 		}
 	}
 
+	internal IReadOnlyList<WildcardBlockRule> WildcardRules
+	{
+		get
+		{
+			lock (_gate)
+			{
+				return GetActiveWildcardRulesLocked();
+			}
+		}
+	}
+
+		internal void ReplaceLocalWildcardRule(WildcardBlockRule oldRule, WildcardBlockRule newRule)
+	{
+		if (oldRule == null || newRule == null) return;
+		lock (_gate)
+		{
+			_wildcardRules = _wildcardRules.Where((WildcardBlockRule rule) => !string.Equals(rule.RawKeyword, oldRule.RawKeyword, StringComparison.OrdinalIgnoreCase)).ToArray();
+			_localOptimisticWildcardRules.RemoveAll(((WildcardBlockRule Rule, DateTimeOffset AddedAtUtc) item) => string.Equals(item.Rule.RawKeyword, oldRule.RawKeyword, StringComparison.OrdinalIgnoreCase) || string.Equals(item.Rule.RawKeyword, newRule.RawKeyword, StringComparison.OrdinalIgnoreCase));
+			if (!_wildcardRules.Any((WildcardBlockRule rule) => string.Equals(rule.RawKeyword, newRule.RawKeyword, StringComparison.OrdinalIgnoreCase))) _localOptimisticWildcardRules.Add((newRule, DateTimeOffset.UtcNow));
+		}
+		RaiseStatusChanged();
+	}
+
+	internal void AddLocalWildcardRule(WildcardBlockRule rule)
+	{
+		if (rule == null)
+		{
+			return;
+		}
+		lock (_gate)
+		{
+			bool exists = _wildcardRules.Any((WildcardBlockRule existing) => string.Equals(existing.RawKeyword, rule.RawKeyword, StringComparison.OrdinalIgnoreCase))
+				|| _localOptimisticWildcardRules.Any(((WildcardBlockRule Rule, DateTimeOffset AddedAtUtc) item) => string.Equals(item.Rule.RawKeyword, rule.RawKeyword, StringComparison.OrdinalIgnoreCase));
+			if (!exists)
+			{
+				_localOptimisticWildcardRules.Add((rule, DateTimeOffset.UtcNow));
+			}
+		}
+		RaiseStatusChanged();
+	}
+
+	internal bool IsHistoryHidden(string? title, string? url)
+	{
+		WildcardBlockRule[] active;
+		lock (_gate)
+		{
+			active = GetActiveWildcardRulesLocked();
+		}
+		foreach (WildcardBlockRule rule in active)
+		{
+			if ((rule.MatchTitle && rule.MatchesTitle(title)) || (rule.MatchUrl && rule.MatchesUrl(url)))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private WildcardBlockRule[] GetActiveWildcardRulesLocked()
+	{
+		if (_localOptimisticWildcardRules.Count == 0)
+		{
+			return _wildcardRules;
+		}
+		DateTimeOffset cutoff = DateTimeOffset.UtcNow.AddMinutes(-2.0);
+		_localOptimisticWildcardRules.RemoveAll(((WildcardBlockRule Rule, DateTimeOffset AddedAtUtc) item) =>
+			item.AddedAtUtc < cutoff
+			|| _wildcardRules.Any((WildcardBlockRule serverRule) => string.Equals(serverRule.RawKeyword, item.Rule.RawKeyword, StringComparison.OrdinalIgnoreCase)));
+		if (_localOptimisticWildcardRules.Count == 0)
+		{
+			return _wildcardRules;
+		}
+		return _wildcardRules
+			.Concat(_localOptimisticWildcardRules.Select(((WildcardBlockRule Rule, DateTimeOffset AddedAtUtc) item) => item.Rule))
+			.DistinctBy((WildcardBlockRule rule) => rule.RawKeyword, StringComparer.OrdinalIgnoreCase)
+			.ToArray();
+	}
+
+	private bool IsWildcardUrlBlockedLocked(Uri uri)
+	{
+		foreach (WildcardBlockRule rule in GetActiveWildcardRulesLocked())
+		{
+			if (rule.MatchUrl && rule.MatchesUrl(uri))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	internal Task InitialRefreshTask => _initialRefreshTask;
 
 	public event Action<string>? StatusChanged;
@@ -348,12 +442,16 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 			else
 			{
 				protectionEnabled = _protectionEnabled;
-				if (!protectionEnabled.HasValue || _snapshotReadAt == DateTimeOffset.MinValue || DateTimeOffset.UtcNow - _snapshotReadAt > TimeSpan.FromSeconds(90.0))
+				if (!protectionEnabled.HasValue)
 				{
-					flag2 = true;
+					// Do not block all websites if FocusFense CLI/rules snapshot is unavailable
+					// (e.g. Steam distribution or FocusFense HTTP 500 with no local cache).
+					flag2 = false;
 				}
 				else
 				{
+					// Fail-open to last known rules: if FocusFense hangs or port 17361 is busy,
+					// keep existing blocking rules instead of disconnecting the user from the entire internet!
 					if (!uri.IdnHost.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) && !uri.IdnHost.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase))
 					{
 						goto IL_01a5;
@@ -390,7 +488,7 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 			goto end_IL_004f;
 			IL_01a5:
 			string host = uri.IdnHost.TrimEnd('.');
-			flag2 = IsDomainBlocked(host);
+			flag2 = IsDomainBlocked(host) || IsWildcardUrlBlockedLocked(uri);
 			end_IL_004f:;
 		}
 		return flag2;
@@ -414,9 +512,9 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 				goto IL_00b4;
 			}
 			protectionEnabled = _protectionEnabled;
-			if (!protectionEnabled.HasValue || _snapshotReadAt == DateTimeOffset.MinValue || DateTimeOffset.UtcNow - _snapshotReadAt > TimeSpan.FromSeconds(90.0))
+			if (!protectionEnabled.HasValue)
 			{
-				flag = true;
+				flag = false;
 				goto IL_00b4;
 			}
 			if (!_forceSafeSearch)
@@ -469,7 +567,8 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 	{
 		lock (_gate)
 		{
-			return new GoogleSearchEarlyPolicy(CreateResultFilterScript(uri, searchResultScanningEnabled, youtubeFeedScanningEnabled, hideYoutubeResultsWhenBudgetExceeded), (_snapshotReadAt == DateTimeOffset.MinValue) ? DateTimeOffset.MinValue : _snapshotReadAt.AddSeconds(90.0));
+			DateTimeOffset expiresAt = (_snapshotReadAt == DateTimeOffset.MinValue) ? DateTimeOffset.UtcNow.AddSeconds(90.0) : _snapshotReadAt.AddSeconds(90.0);
+			return new GoogleSearchEarlyPolicy(CreateResultFilterScript(uri, searchResultScanningEnabled, youtubeFeedScanningEnabled, hideYoutubeResultsWhenBudgetExceeded), expiresAt);
 		}
 	}
 
@@ -517,19 +616,29 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 			{
 				return null;
 			}
-			bool flag7 = flag && (_domains.Length != 0 || _keywords.Length != 0 || _blockedYoutubeVideos.Count > 0 || _blockedYoutubeHandles.Count > 0 || _blockedYoutubeChannels.Count > 0);
+			WildcardBlockRule[] activeWildcardRules = GetActiveWildcardRulesLocked();
+			bool flag7 = flag && (_domains.Length != 0 || _keywords.Length != 0 || activeWildcardRules.Length != 0 || _blockedYoutubeVideos.Count > 0 || _blockedYoutubeHandles.Count > 0 || _blockedYoutubeChannels.Count > 0);
 			bool flag8 = flag7 || (youtubeFeedScanningEnabled && ((flag2 && _hideYoutubeResults) || (flag5 && _hideYoutubeHomeFeed))) || (flag2 && (hideYoutubeResultsWhenBudgetExceeded || _youtubeStatsExemptTitleKeywords.Length != 0));
-			bool flag9 = searchResultScanningEnabled && flag6 && (_hideSerp || _domains.Length != 0 || _keywords.Length != 0);
+			bool flag9 = searchResultScanningEnabled && flag6 && (_hideSerp || _domains.Length != 0 || _keywords.Length != 0 || activeWildcardRules.Length != 0);
 			if (!flag8 && !flag9)
 			{
 				return null;
 			}
+			string wildcardRevisionSuffix = activeWildcardRules.Length == 0
+				? string.Empty
+				: ":wc:" + string.Join(",", activeWildcardRules.Select((WildcardBlockRule rule) => rule.RawKeyword));
 			return FocusFenseResultFilter.CreateScript(JsonSerializer.Serialize(new
 			{
 				revision = _revision,
-				filterRevision = _revision + ":yt-exempt:" + string.Join("|", _youtubeStatsExemptTitleKeywords) + ":hide-after-budget:" + (hideYoutubeResultsWhenBudgetExceeded ? "1" : "0"),
+				filterRevision = _revision + ":yt-exempt:" + string.Join("|", _youtubeStatsExemptTitleKeywords) + ":hide-after-budget:" + (hideYoutubeResultsWhenBudgetExceeded ? "1" : "0") + wildcardRevisionSuffix,
 				domains = _domains,
 				keywords = _keywords,
+				wildcardRules = activeWildcardRules.Select((WildcardBlockRule rule) => new
+				{
+					pattern = rule.Pattern,
+					matchTitle = rule.MatchTitle,
+					matchUrl = rule.MatchUrl
+				}).ToArray(),
 				statisticsExemptTitleKeywords = _youtubeStatsExemptTitleKeywords,
 				videoIds = _blockedYoutubeVideos,
 				handles = _blockedYoutubeHandles,
@@ -945,49 +1054,57 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 			}
 			else
 			{
-				ProcessStartInfo processStartInfo = ResolveCliStartInfo();
-				processStartInfo.ArgumentList.Add("--json");
-				processStartInfo.ArgumentList.Add("rules");
-				processStartInfo.ArgumentList.Add("list");
-				processStartInfo.ArgumentList.Add("--browser");
-				processStartInfo.ArgumentList.Add("3f");
-				processStartInfo.UseShellExecute = false;
-				processStartInfo.CreateNoWindow = true;
-				processStartInfo.RedirectStandardOutput = true;
-				processStartInfo.RedirectStandardError = true;
-				using Process process = Process.Start(processStartInfo);
-				if (process == null)
-				{
-					throw new IOException("FocusFense CLI did not start.");
-				}
-				Task<string> stdout = process.StandardOutput.ReadToEndAsync(_lifetime.Token);
-				Task<string> stderr = process.StandardError.ReadToEndAsync(_lifetime.Token);
-				using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-				timeout.CancelAfter(TimeSpan.FromSeconds(20.0));
 				try
 				{
-					await process.WaitForExitAsync(timeout.Token).ConfigureAwait(continueOnCapturedContext: false);
-				}
-				catch (OperationCanceledException)
-				{
+					ProcessStartInfo processStartInfo = ResolveCliStartInfo();
+					processStartInfo.ArgumentList.Add("--json");
+					processStartInfo.ArgumentList.Add("rules");
+					processStartInfo.ArgumentList.Add("list");
+					processStartInfo.ArgumentList.Add("--browser");
+					processStartInfo.ArgumentList.Add("3f");
+					processStartInfo.UseShellExecute = false;
+					processStartInfo.CreateNoWindow = true;
+					processStartInfo.RedirectStandardOutput = true;
+					processStartInfo.RedirectStandardError = true;
+					using Process process = Process.Start(processStartInfo);
+					if (process == null)
+					{
+						throw new IOException("FocusFense CLI did not start.");
+					}
+					Task<string> stdout = process.StandardOutput.ReadToEndAsync(_lifetime.Token);
+					Task<string> stderr = process.StandardError.ReadToEndAsync(_lifetime.Token);
+					using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+					timeout.CancelAfter(TimeSpan.FromSeconds(20.0));
 					try
 					{
-						process.Kill(entireProcessTree: true);
+						await process.WaitForExitAsync(timeout.Token).ConfigureAwait(continueOnCapturedContext: false);
 					}
-					catch (InvalidOperationException)
+					catch (OperationCanceledException)
 					{
+						try
+						{
+							process.Kill(entireProcessTree: true);
+						}
+						catch (InvalidOperationException)
+						{
+						}
+						if (_lifetime.IsCancellationRequested)
+						{
+							throw;
+						}
+						throw new TimeoutException("FocusFense rule read timed out.");
 					}
-					if (_lifetime.IsCancellationRequested)
+					json = await stdout.ConfigureAwait(continueOnCapturedContext: false);
+					await stderr.ConfigureAwait(continueOnCapturedContext: false);
+					if (process.ExitCode != 0)
 					{
-						throw;
+						throw new IOException("FocusFense rule read failed.");
 					}
-					throw new TimeoutException("FocusFense rule read timed out.");
+					TryWriteCachedSnapshotJson(json);
 				}
-				json = await stdout.ConfigureAwait(continueOnCapturedContext: false);
-				await stderr.ConfigureAwait(continueOnCapturedContext: false);
-				if (process.ExitCode != 0)
+				catch (Exception) when (!_lifetime.IsCancellationRequested && !HasSnapshot && TryReadCachedSnapshotJson(out string cachedJson))
 				{
-					throw new IOException("FocusFense rule read failed.");
+					json = cachedJson;
 				}
 			}
 			using JsonDocument document = JsonDocument.Parse(json);
@@ -1013,7 +1130,25 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 				select NormalizeDomain(x.GetString()) into x
 				where x.Length > 0
 				select x).Distinct<string>(StringComparer.OrdinalIgnoreCase).ToArray();
-			string[] keywords = ReadStringSet(value3, "keywords").ToArray();
+			HashSet<string> rawKeywords = ReadStringSet(value3, "keywords");
+			List<string> normalKeywords = new List<string>();
+			List<WildcardBlockRule> parsedWildcardRules = new List<WildcardBlockRule>();
+			foreach (string rawKeyword in rawKeywords)
+			{
+				if (WildcardBlockRule.IsWildcardKeyword(rawKeyword))
+				{
+					if (WildcardBlockRule.TryParseKeyword(rawKeyword, out WildcardBlockRule? parsedRule) && parsedRule != null)
+					{
+						parsedWildcardRules.Add(parsedRule);
+					}
+					continue;
+				}
+				normalKeywords.Add(rawKeyword);
+			}
+			string[] keywords = normalKeywords.ToArray();
+			WildcardBlockRule[] wildcardRules = parsedWildcardRules
+				.DistinctBy((WildcardBlockRule rule) => rule.RawKeyword, StringComparer.OrdinalIgnoreCase)
+				.ToArray();
 			bool? enabled = flag.GetBoolean();
 			DateTimeOffset dateTimeOffset = DateTimeOffset.FromUnixTimeMilliseconds(value6);
 			if (dateTimeOffset > DateTimeOffset.UtcNow.AddMinutes(2.0) || dateTimeOffset < DateTimeOffset.UtcNow.AddDays(-7.0))
@@ -1044,6 +1179,9 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 					select IPAddress.Parse(x)).ToHashSet();
 				_wildcardDomainRules = domains.Where((string x) => x.Contains('*')).ToArray();
 				_keywords = keywords;
+				_wildcardRules = wildcardRules;
+				_localOptimisticWildcardRules.RemoveAll(((WildcardBlockRule Rule, DateTimeOffset AddedAtUtc) item) =>
+					wildcardRules.Any((WildcardBlockRule serverRule) => string.Equals(serverRule.RawKeyword, item.Rule.RawKeyword, StringComparison.OrdinalIgnoreCase)));
 				_blockedYoutubeVideos = videoIds;
 				_blockedYoutubeHandles = handles;
 				_blockedYoutubeChannels = channels;
@@ -1085,6 +1223,152 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 		finally
 		{
 			Volatile.Write(ref _refreshing, 0);
+		}
+	}
+
+	private static string GetCachedSnapshotPath()
+	{
+		return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "3F", "FocusFense", "rules-cache-v1.json");
+	}
+
+	private static void TryWriteCachedSnapshotJson(string json)
+	{
+		try
+		{
+			using JsonDocument doc = JsonDocument.Parse(json);
+			if (doc.RootElement.TryGetProperty("ok", out JsonElement ok) && ok.ValueKind == JsonValueKind.True && doc.RootElement.TryGetProperty("data", out _))
+			{
+				string path = GetCachedSnapshotPath();
+				Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+				File.WriteAllText(path, json);
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	private static bool TryReadCachedSnapshotJson(out string cachedJson)
+	{
+		cachedJson = string.Empty;
+		string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+		string[] candidates = new string[3]
+		{
+			GetCachedSnapshotPath(),
+			Path.Combine(localAppData, "SixVPNBlocker", "firefox_blocker", "rules_snapshot.json"),
+			Path.Combine(localAppData, "SixVPNBlocker", "chrome_blocker", "rules_snapshot.json")
+		};
+		foreach (string path in candidates)
+		{
+			try
+			{
+				if (!File.Exists(path))
+				{
+					continue;
+				}
+				string raw = File.ReadAllText(path);
+				using JsonDocument doc = JsonDocument.Parse(raw);
+				JsonElement root = doc.RootElement;
+				if (root.ValueKind != JsonValueKind.Object)
+				{
+					continue;
+				}
+				if (root.TryGetProperty("ok", out JsonElement ok) && ok.ValueKind == JsonValueKind.True && root.TryGetProperty("data", out JsonElement data) && data.TryGetProperty("blockedDomains", out _))
+				{
+					cachedJson = raw;
+					return true;
+				}
+				if (root.TryGetProperty("blockedDomains", out _))
+				{
+					string revision = (root.TryGetProperty("rulesRevision", out JsonElement rev) && rev.ValueKind == JsonValueKind.String && !string.IsNullOrWhiteSpace(rev.GetString()))
+						? rev.GetString()!
+						: Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant();
+					long updatedAtMs = (root.TryGetProperty("updatedAtMs", out JsonElement upd) && upd.TryGetInt64(out long ms))
+						? ms
+						: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+					var wrapped = new Dictionary<string, object?>
+					{
+						["ok"] = true,
+						["data"] = JsonSerializer.Deserialize<Dictionary<string, object?>>(raw) ?? new Dictionary<string, object?>()
+					};
+					var dataDict = (Dictionary<string, object?>)wrapped["data"]!;
+					if (!dataDict.ContainsKey("rulesRevision"))
+					{
+						dataDict["rulesRevision"] = revision;
+					}
+					if (!dataDict.ContainsKey("updatedAtMs"))
+					{
+						dataDict["updatedAtMs"] = updatedAtMs;
+					}
+					if (!dataDict.ContainsKey("protectionEnabled"))
+					{
+						dataDict["protectionEnabled"] = true;
+					}
+					if (IsThreeFAllowedYoutubeInFocusFense() && dataDict.TryGetValue("blockedDomains", out object? rawDomains) && rawDomains is JsonElement domEl && domEl.ValueKind == JsonValueKind.Array)
+					{
+						var filtered = new List<string>();
+						foreach (JsonElement item in domEl.EnumerateArray())
+						{
+							string? d = item.GetString();
+							if (string.IsNullOrWhiteSpace(d)) continue;
+							string norm = d.Trim().ToLowerInvariant();
+							if (norm == "youtube.com" || norm == "youtu.be" || norm == "youtube-nocookie.com") continue;
+							filtered.Add(d);
+						}
+						dataDict["blockedDomains"] = filtered;
+						dataDict["rulesRevision"] = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(raw + "|3f-yt-allow"))).ToLowerInvariant();
+					}
+					cachedJson = JsonSerializer.Serialize(wrapped);
+					return true;
+				}
+			}
+			catch
+			{
+			}
+		}
+		return false;
+	}
+
+	private static bool IsThreeFAllowedYoutubeInFocusFense()
+	{
+		try
+		{
+			string prefsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "com.sixcleanroom", "Focus Fense", "shared_preferences.json");
+			if (!File.Exists(prefsPath))
+			{
+				return true;
+			}
+			using JsonDocument prefsDoc = JsonDocument.Parse(File.ReadAllText(prefsPath));
+			if (!prefsDoc.RootElement.TryGetProperty("flutter.focusfense.youtube_browser_access_policy.v1", out JsonElement policyProp))
+			{
+				return true;
+			}
+			string? policyRaw = policyProp.ValueKind == JsonValueKind.String ? policyProp.GetString() : policyProp.GetRawText();
+			if (string.IsNullOrWhiteSpace(policyRaw))
+			{
+				return true;
+			}
+			using JsonDocument policyDoc = JsonDocument.Parse(policyRaw);
+			bool enabled = policyDoc.RootElement.TryGetProperty("enabled", out JsonElement en) && en.ValueKind == JsonValueKind.True;
+			if (!enabled)
+			{
+				return true;
+			}
+			if (policyDoc.RootElement.TryGetProperty("allowedBrowserIds", out JsonElement allowed) && allowed.ValueKind == JsonValueKind.Array)
+			{
+				foreach (JsonElement item in allowed.EnumerateArray())
+				{
+					if (string.Equals(item.GetString()?.Trim(), "3f", StringComparison.OrdinalIgnoreCase))
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+		catch
+		{
+			return false;
 		}
 	}
 
@@ -1330,3 +1614,4 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 		}
 	}
 }
+

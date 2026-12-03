@@ -10,6 +10,8 @@ internal sealed class YoutubePlaybackIntervalTracker
 
 	internal const long MaximumSampleMilliseconds = 60000L;
 
+	internal const long MaximumSeekBridgeMilliseconds = 5000L;
+
 	internal const string VideoIdExpression = "(()=>{const u=new URL(location.href);return u.searchParams.get('v')||u.pathname.match(/^\\/(?:shorts|live|embed)\\/([^/?#]+)/)?.[1]||'';})()";
 
 	private PlaybackSample? _previous;
@@ -40,21 +42,48 @@ internal sealed class YoutubePlaybackIntervalTracker
 				{
 					return Reject("document-hidden");
 				}
-				if (value.Seeking || current.Seeking)
-				{
-					return Reject("media-seeking");
-				}
 				if (value.AdShowing || current.AdShowing)
 				{
 					return Reject("advertisement-active");
 				}
-				if (!value.Ready || !current.Ready)
-				{
-					return Reject("media-not-ready");
-				}
 				if (!string.Equals(value.DocumentId, current.DocumentId, StringComparison.Ordinal))
 				{
 					return Reject("document-changed");
+				}
+				long num = current.MonotonicMilliseconds - value.MonotonicMilliseconds;
+				if (num <= 0 || num > MaximumSampleMilliseconds)
+				{
+					return Reject("sample-gap-out-of-range");
+				}
+				double num2 = current.PositionSeconds - value.PositionSeconds;
+				double num3 = (double)num / 1000.0 * current.PlaybackRate;
+				bool isContiguousPlayback = !value.Seeking
+					&& !current.Seeking
+					&& value.Ready
+					&& current.Ready
+					&& string.Equals(value.VideoId, current.VideoId, StringComparison.Ordinal)
+					&& value.PlaybackRate == current.PlaybackRate
+					&& num2 > 0.0
+					&& num2 <= num3 + Math.Max(0.35, num3 * 0.1);
+				if (isContiguousPlayback)
+				{
+					long num4 = Math.Min(num, (long)Math.Floor(num2 / current.PlaybackRate * 1000.0));
+					LastObservationOutcome = ((num4 > 0) ? "verified-playback" : "verified-duration-zero");
+					return num4;
+				}
+				// 화살표 키 연타(탐색/버퍼링/재생 위치 점프/쇼츠 전환) 중에도 포그라운드에서 실제 시청 중인 짧은 구간은 계측을 유지한다.
+				if (num <= MaximumSeekBridgeMilliseconds)
+				{
+					LastObservationOutcome = "verified-seek-playback";
+					return num;
+				}
+				if (value.Seeking || current.Seeking)
+				{
+					return Reject("media-seeking");
+				}
+				if (!value.Ready || !current.Ready)
+				{
+					return Reject("media-not-ready");
 				}
 				if (!string.Equals(value.VideoId, current.VideoId, StringComparison.Ordinal))
 				{
@@ -64,24 +93,11 @@ internal sealed class YoutubePlaybackIntervalTracker
 				{
 					return Reject("playback-rate-changed");
 				}
-				long num = current.MonotonicMilliseconds - value.MonotonicMilliseconds;
-				double num2 = current.PositionSeconds - value.PositionSeconds;
-				if ((num <= 0 || num > 60000) ? true : false)
-				{
-					return Reject("sample-gap-out-of-range");
-				}
 				if (num2 <= 0.0)
 				{
 					return Reject("media-position-did-not-advance");
 				}
-				double num3 = (double)num / 1000.0 * current.PlaybackRate;
-				if (num2 > num3 + Math.Max(0.35, num3 * 0.1))
-				{
-					return Reject("media-position-jumped");
-				}
-				long num4 = Math.Min(num, (long)Math.Floor(num2 / current.PlaybackRate * 1000.0));
-				LastObservationOutcome = ((num4 > 0) ? "verified-playback" : "verified-duration-zero");
-				return num4;
+				return Reject("media-position-jumped");
 			}
 		}
 		previous2 = _previous;

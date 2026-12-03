@@ -40,6 +40,8 @@ internal sealed class AppearanceDialog : Form
 
 	private readonly CheckBox _hideYoutubeResultsWhenBudgetExceeded = new CheckBox();
 
+	private readonly CheckBox _nightMode = new CheckBox();
+
 	private readonly ComboBox _font = new ComboBox();
 
 	private readonly ComboBox _searchProvider = new ComboBox();
@@ -264,8 +266,8 @@ internal sealed class AppearanceDialog : Form
 
 	private Control BuildSearchCard()
 	{
-		Panel panel = Card(620, 116);
-		panel.Controls.Add(SectionTitle("주소창 검색 엔진", 18));
+		Panel panel = Card(620, 154);
+		panel.Controls.Add(SectionTitle("주소창 검색 엔진 및 밤 모드", 18));
 		_searchProvider.DropDownStyle = ComboBoxStyle.DropDownList;
 		_searchProvider.Location = new Point(18, 60);
 		_searchProvider.Size = new Size(230, 32);
@@ -281,6 +283,11 @@ internal sealed class AppearanceDialog : Form
 			ForeColor = Muted
 		};
 		panel.Controls.Add(value);
+		_nightMode.Text = "밤 모드 켜기 (Google 등 자체 다크 모드 우선 · 이미지/아이콘/포인트 컬러 보존)";
+		_nightMode.Location = new Point(18, 108);
+		_nightMode.AutoSize = true;
+		_nightMode.ForeColor = Ink;
+		panel.Controls.Add(_nightMode);
 		return panel;
 	}
 
@@ -298,6 +305,7 @@ internal sealed class AppearanceDialog : Form
 		_scanSearchResults.Checked = appearance2.EnableSearchResultScanning;
 		_scanYoutubeFeed.Checked = appearance2.EnableYoutubeFeedScanning;
 		_hideYoutubeResultsWhenBudgetExceeded.Checked = appearance2.HideYoutubeResultsWhenBudgetExceeded;
+		_nightMode.Checked = appearance2.NightMode;
 		_selectedSource = appearance2.BackgroundImagePath;
 		_useWallpaper.Checked = !string.IsNullOrWhiteSpace(_selectedSource) && File.Exists(_selectedSource);
 		if (_useWallpaper.Checked)
@@ -388,7 +396,7 @@ internal sealed class AppearanceDialog : Form
 			{
 				backgroundImagePath = AppearanceSettingsStore.CopyBackgroundImage(_dataRoot, _selectedSource);
 			}
-			Result = new BrowserAppearance(ColorTranslator.ToHtml(_accent), _font.SelectedItem?.ToString() ?? "Segoe UI", (float)_fontSize.Value, backgroundImagePath, _showShortcuts.Checked, _showWidgets.Checked, _searchProvider.SelectedValue?.ToString() ?? "google", _scanSearchResults.Checked || _scanYoutubeFeed.Checked, _scanSearchResults.Checked, _scanYoutubeFeed.Checked, _hideYoutubeResultsWhenBudgetExceeded.Checked);
+			Result = new BrowserAppearance(ColorTranslator.ToHtml(_accent), _font.SelectedItem?.ToString() ?? "Segoe UI", (float)_fontSize.Value, backgroundImagePath, _showShortcuts.Checked, _showWidgets.Checked, _searchProvider.SelectedValue?.ToString() ?? "google", _scanSearchResults.Checked || _scanYoutubeFeed.Checked, _scanSearchResults.Checked, _scanYoutubeFeed.Checked, _hideYoutubeResultsWhenBudgetExceeded.Checked, _nightMode.Checked);
 			AppearanceSettingsStore.Save(_dataRoot, Result);
 			base.DialogResult = DialogResult.OK;
 			Close();

@@ -1,0 +1,28 @@
+{
+  "name": "threef-browser-mcp",
+  "version": "1.0.0",
+  "description": "Universal open-source MCP server for 3F.Browser with full CDP automation, built-in WebAuthn Passkey authenticator, and DPAPI encrypted login vault.",
+  "type": "module",
+  "main": "./src/server.js",
+  "bin": {
+    "threef-browser-mcp": "./src/server.js"
+  },
+  "scripts": {
+    "start": "node ./src/server.js",
+    "install-agents": "node ./scripts/install-agents.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "3f-browser",
+    "browser-automation",
+    "webauthn",
+    "passkey",
+    "cdp"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "zod": "^3.25.0"
+  }
+}

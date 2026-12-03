@@ -4,8 +4,35 @@ namespace _3F.Browser.Modules.BrowserShell;
 
 internal static class BrowserShortcutRouter
 {
+	internal static bool TryGetZoomDelta(Keys keyData, out double delta)
+	{
+		delta = 0.0;
+		if ((keyData & Keys.Control) == 0 || (keyData & Keys.Alt) != 0)
+		{
+			return false;
+		}
+		Keys key = keyData & Keys.KeyCode;
+		switch (key)
+		{
+		case Keys.Add:
+		case Keys.Oemplus:
+			delta = 0.1;
+			return true;
+		case Keys.Subtract:
+		case Keys.OemMinus:
+			delta = -0.1;
+			return true;
+		default:
+			return false;
+		}
+	}
+
 	internal static bool IsRouted(Keys keyData)
 	{
+		if (TryGetZoomDelta(keyData, out _))
+		{
+			return true;
+		}
 		Keys keys = keyData & Keys.KeyCode;
 		bool flag = (keyData & Keys.Control) != 0;
 		bool flag2 = (keyData & Keys.Shift) != 0;
@@ -100,3 +127,4 @@ internal static class BrowserShortcutRouter
 		}
 	}
 }
+

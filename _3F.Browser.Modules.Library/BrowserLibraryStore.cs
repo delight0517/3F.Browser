@@ -93,7 +93,7 @@ internal sealed class BrowserLibraryStore
 		lock (_gate)
 		{
 			Write(_historyPath, (from item in Read<HistoryEntry>(_historyPath)
-				where item.Url != url2
+				where !string.Equals(item.Url, url2, StringComparison.OrdinalIgnoreCase)
 				select item).ToList());
 		}
 	}

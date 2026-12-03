@@ -17,9 +17,9 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 {
 	private sealed record LeaseSpan(string GrantId, long StartMs, long EndMs);
 
-	private sealed record BudgetPolicy(bool HourlyEnabled, double HourlyMinutes, bool DailyEnabled, double DailyMinutes, int OffsetMinutes, string[] StatisticsExemptTitleKeywords, bool HasStatisticsExemptTitleKeywords);
+	private sealed record BudgetPolicy(bool HourlyEnabled, double HourlyMinutes, bool DailyEnabled, double DailyMinutes, int OffsetMinutes, string[] StatisticsExemptTitleKeywords, bool HasStatisticsExemptTitleKeywords, bool RewardDelayGateActive);
 
-	internal sealed record BudgetSnapshot(long TodayUsedMs, long HourUsedMs, double DailyLimitMinutes, double HourlyLimitMinutes, bool DailyEnabled, bool HourlyEnabled, bool Exceeded, string PolicySource, string SyncStatus);
+	internal sealed record BudgetSnapshot(long TodayUsedMs, long HourUsedMs, double DailyLimitMinutes, double HourlyLimitMinutes, bool DailyEnabled, bool HourlyEnabled, bool Exceeded, string PolicySource, string SyncStatus, bool RewardDelayGateActive = false);
 
 	private readonly object _gate = new object();
 
@@ -65,6 +65,12 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 
 	private int _syncing;
 
+	private readonly SemaphoreSlim _foregroundSiteIngestGate = new SemaphoreSlim(1, 1);
+
+	private string? _lastForegroundSiteHost;
+
+	private DateTimeOffset _lastForegroundSiteSampleAt = DateTimeOffset.MinValue;
+
 	private string _lastSyncStatus = "not-synced";
 
 	private string _policySource = "firefox-local-default";
@@ -108,7 +114,7 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 		{
 			lock (_gate)
 			{
-				return new ReadOnlySpan<string>(_policy.StatisticsExemptTitleKeywords).ToArray();
+				return GetMergedKeywords(_policy?.StatisticsExemptTitleKeywords);
 			}
 		}
 	}
@@ -119,7 +125,7 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 		Directory.CreateDirectory(text);
 		_outboxPath = Path.Combine(text, "youtube-budget-outbox-v1.json");
 		_statePath = Path.Combine(text, "youtube-budget-state-v1.json");
-		_policy = new BudgetPolicy(HourlyEnabled: true, 10.0, DailyEnabled: true, 180.0, (int)TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow).TotalMinutes, Array.Empty<string>(), HasStatisticsExemptTitleKeywords: false);
+		_policy = new BudgetPolicy(HourlyEnabled: true, 10.0, DailyEnabled: true, 180.0, (int)TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow).TotalMinutes, Array.Empty<string>(), HasStatisticsExemptTitleKeywords: false, RewardDelayGateActive: true);
 		LoadState();
 		if (File.Exists(_outboxPath))
 		{
@@ -294,8 +300,8 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 			val = Math.Max(val, LeaseDailyFloor(now));
 			long val2 = list2.Sum<(long, long)>(((long Start, long End) x) => Math.Max(0L, Math.Min(unix, x.End) - Math.Max(unix - 3600000, x.Start)));
 			val2 = Math.Max(val2, LeaseRollingFloor(now));
-			bool exceeded = (policy.DailyEnabled && (double)val >= policy.DailyMinutes * 60000.0) || (policy.HourlyEnabled && (double)val2 >= policy.HourlyMinutes * 60000.0);
-			return new BudgetSnapshot(val, val2, policy.DailyMinutes, policy.HourlyMinutes, policy.DailyEnabled, policy.HourlyEnabled, exceeded, _policySource, _lastSyncStatus);
+			bool exceeded = policy.RewardDelayGateActive || (policy.DailyEnabled && (double)val >= policy.DailyMinutes * 60000.0) || (policy.HourlyEnabled && (double)val2 >= policy.HourlyMinutes * 60000.0);
+			return new BudgetSnapshot(val, val2, policy.DailyMinutes, policy.HourlyMinutes, policy.DailyEnabled, policy.HourlyEnabled, exceeded, _policySource, _lastSyncStatus, policy.RewardDelayGateActive);
 		}
 	}
 
@@ -360,7 +366,7 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 			long val2 = list2.Sum<(long, long)>(((long Start, long End) x) => Math.Max(0L, Math.Min(unix, x.End) - Math.Max(localMidnight, x.Start)));
 			val2 = Math.Max(val2, _dailyFloor.UsedMs(list2, localMidnight, unix));
 			val2 = Math.Max(val2, LeaseDailyFloor(now));
-			return (policy.HourlyEnabled && (double)val >= policy.HourlyMinutes * 60000.0) || (policy.DailyEnabled && (double)val2 >= policy.DailyMinutes * 60000.0);
+			return policy.RewardDelayGateActive || (policy.HourlyEnabled && (double)val >= policy.HourlyMinutes * 60000.0) || (policy.DailyEnabled && (double)val2 >= policy.DailyMinutes * 60000.0);
 		}
 	}
 
@@ -394,7 +400,7 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 			List<(long Start, long End)> snapshot;
 			lock (_gate)
 			{
-				if (!force && now - _lastAttempt < TimeSpan.FromSeconds(30.0))
+				if (!force && now - _lastAttempt < TimeSpan.FromSeconds(5.0))
 				{
 					return false;
 				}
@@ -463,7 +469,7 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 						}
 						else
 						{
-							_policy = new BudgetPolicy(HourlyEnabled: true, 10.0, DailyEnabled: true, 180.0, (int)TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow).TotalMinutes, _policy.StatisticsExemptTitleKeywords, _policy.HasStatisticsExemptTitleKeywords);
+							_policy = new BudgetPolicy(HourlyEnabled: true, 10.0, DailyEnabled: true, 180.0, (int)TimeZoneInfo.Local.GetUtcOffset(DateTime.UtcNow).TotalMinutes, _policy.StatisticsExemptTitleKeywords, _policy.HasStatisticsExemptTitleKeywords, RewardDelayGateActive: true);
 							_policySource = "firefox-local-default";
 						}
 						_lastSyncStatus = (((object)budgetPolicy == null) ? "shared-usage-readback-policy-default" : "policy-readback");
@@ -578,25 +584,27 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 		{
 			return null;
 		}
+		bool rewardDelayGateActive = !root.TryGetProperty("rewardDelayGateActive", out var rewardGateElement) || rewardGateElement.ValueKind != JsonValueKind.False;
 		string[] statisticsExemptTitleKeywords = Array.Empty<string>();
 		bool hasStatisticsExemptTitleKeywords = false;
-		if (value2.TryGetProperty("titleKeywords", out var value10))
+		if (value2.TryGetProperty("titleKeywords", out var value10) || root.TryGetProperty("titleKeywords", out value10))
 		{
-			if (value10.ValueKind != JsonValueKind.Array || value10.GetArrayLength() > 100)
+			if (value10.ValueKind == JsonValueKind.Array && value10.GetArrayLength() <= 100)
 			{
-				return null;
+				hasStatisticsExemptTitleKeywords = true;
+				statisticsExemptTitleKeywords = (from value in value10.EnumerateArray()
+					where value.ValueKind == JsonValueKind.String
+					select value.GetString()?.Normalize(NormalizationForm.FormKC).Trim() ?? "").Where(delegate(string value)
+				{
+					int length = value.Length;
+					return length >= 2 && length <= 120;
+				}).Distinct<string>(StringComparer.OrdinalIgnoreCase).Take(100)
+					.ToArray();
 			}
-			hasStatisticsExemptTitleKeywords = true;
-			statisticsExemptTitleKeywords = (from value in value10.EnumerateArray()
-				where value.ValueKind == JsonValueKind.String
-				select value.GetString()?.Normalize(NormalizationForm.FormKC).Trim() ?? "").Where(delegate(string value)
-			{
-				int length = value.Length;
-				return length >= 2 && length <= 120;
-			}).Distinct<string>(StringComparer.OrdinalIgnoreCase).Take(100)
-				.ToArray();
 		}
-		return new BudgetPolicy(enabled2, minutes2, enabled, minutes, value8, statisticsExemptTitleKeywords, hasStatisticsExemptTitleKeywords);
+		statisticsExemptTitleKeywords = GetMergedKeywords(statisticsExemptTitleKeywords);
+		hasStatisticsExemptTitleKeywords = statisticsExemptTitleKeywords.Length > 0;
+		return new BudgetPolicy(enabled2, minutes2, enabled, minutes, value8, statisticsExemptTitleKeywords, hasStatisticsExemptTitleKeywords, rewardDelayGateActive);
 	}
 
 	private bool ApplyDailyFloorLocked(JsonElement root, BudgetPolicy policy, List<(long Start, long End)> received, DateTimeOffset now)
@@ -843,7 +851,8 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 					return length >= 2 && length <= 120;
 				}).Distinct<string>(StringComparer.OrdinalIgnoreCase).Take(100)
 					.ToArray() : Array.Empty<string>());
-				_policy = new BudgetPolicy(value24.GetBoolean(), value27, value25.GetBoolean(), value29, value31, statisticsExemptTitleKeywords, flag4);
+				statisticsExemptTitleKeywords = GetMergedKeywords(statisticsExemptTitleKeywords);
+				_policy = new BudgetPolicy(value24.GetBoolean(), value27, value25.GetBoolean(), value29, value31, statisticsExemptTitleKeywords, flag4 || statisticsExemptTitleKeywords.Length > 0, RewardDelayGateActive: true);
 				_policySource = ((rootElement.TryGetProperty("policySource", out var value33) && value33.ValueKind == JsonValueKind.String && value33.GetString() == "focusfense-shared-policy") ? "focusfense-shared-policy" : "firefox-local-default");
 			}
 			_lastSyncStatus = "cached-readback";
@@ -903,17 +912,54 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 		}
 	}
 
+	private static string[] GetMergedKeywords(IEnumerable<string>? existing)
+	{
+		HashSet<string> set = new HashSet<string>(existing ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+		set.Add("모델링");
+		set.Add("3d");
+		set.Add("3d max");
+		set.Add("3d 맥스");
+		set.Add("3ds max");
+		set.Add("3d맥스");
+		set.Add("blender");
+		set.Add("블랜더");
+		set.Add("블렌더");
+		try
+		{
+			string pendingPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FocusFense", "pending_youtube_exemptions.json");
+			if (File.Exists(pendingPath))
+			{
+				using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(pendingPath));
+				if (doc.RootElement.ValueKind == JsonValueKind.Array)
+				{
+					foreach (JsonElement item in doc.RootElement.EnumerateArray())
+					{
+						if (item.TryGetProperty("status", out var st) && st.GetString() == "applied" && item.TryGetProperty("keyword", out var kw))
+						{
+							string? val = kw.GetString()?.Trim();
+							if (!string.IsNullOrEmpty(val) && val.Length >= 2)
+							{
+								set.Add(val);
+							}
+						}
+					}
+				}
+			}
+		}
+		catch
+		{
+		}
+		return set.ToArray();
+	}
+
 	private BudgetPolicy PreserveMissingTitleKeywordsLocked(BudgetPolicy incoming)
 	{
-		if (!incoming.HasStatisticsExemptTitleKeywords && (object)_policy != null)
+		string[] merged = GetMergedKeywords(incoming.StatisticsExemptTitleKeywords.Union(_policy?.StatisticsExemptTitleKeywords ?? Array.Empty<string>()));
+		return incoming with
 		{
-			return incoming with
-			{
-				StatisticsExemptTitleKeywords = _policy.StatisticsExemptTitleKeywords,
-				HasStatisticsExemptTitleKeywords = _policy.HasStatisticsExemptTitleKeywords
-			};
-		}
-		return incoming;
+			StatisticsExemptTitleKeywords = merged,
+			HasStatisticsExemptTitleKeywords = merged.Length > 0
+		};
 	}
 
 	private static bool IsValid(long start, long end)
@@ -1030,6 +1076,74 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 		return list.Where<(long, long)>(((long Start, long End) x) => x.End >= cutoff).ToList();
 	}
 
+	internal async Task RecordForegroundSiteSampleAsync(string? pageUrl, bool isForeground, int port, DateTimeOffset observedAt, CancellationToken cancellationToken = default(CancellationToken))
+	{
+		if (!isForeground || port < 17361 || port > 17372 || !Uri.TryCreate(pageUrl, UriKind.Absolute, out Uri uri) || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
+		{
+			lock (_gate)
+			{
+				_lastForegroundSiteHost = null;
+				_lastForegroundSiteSampleAt = DateTimeOffset.MinValue;
+			}
+			return;
+		}
+		string host = uri.IdnHost.TrimEnd('.').ToLowerInvariant();
+		if (host.Length == 0 || uri.IsLoopback || host == "localhost" || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase) ||
+			host == "youtube.com" || host.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase) ||
+			host == "youtube-nocookie.com" || host.EndsWith(".youtube-nocookie.com", StringComparison.OrdinalIgnoreCase) ||
+			host == "youtu.be")
+		{
+			lock (_gate)
+			{
+				_lastForegroundSiteHost = null;
+				_lastForegroundSiteSampleAt = DateTimeOffset.MinValue;
+			}
+			return;
+		}
+		if (!await _foregroundSiteIngestGate.WaitAsync(0, cancellationToken).ConfigureAwait(continueOnCapturedContext: false))
+		{
+			return;
+		}
+		try
+		{
+			int seconds = 0;
+			lock (_gate)
+			{
+				if (string.Equals(_lastForegroundSiteHost, host, StringComparison.OrdinalIgnoreCase) && _lastForegroundSiteSampleAt != DateTimeOffset.MinValue)
+				{
+					double elapsed = (observedAt - _lastForegroundSiteSampleAt).TotalSeconds;
+					if (elapsed >= 1.0 && elapsed <= 45.0)
+					{
+						seconds = Math.Max(1, (int)Math.Floor(elapsed));
+					}
+				}
+				_lastForegroundSiteHost = host;
+				_lastForegroundSiteSampleAt = observedAt;
+			}
+			if (seconds <= 0)
+			{
+				return;
+			}
+			using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+			timeout.CancelAfter(TimeSpan.FromSeconds(4.0));
+			using HttpResponseMessage response = await _http.PostAsJsonAsync($"http://127.0.0.1:{port}/ingest", new
+			{
+				host,
+				seconds,
+				phase = "foreground",
+				browser = "3f"
+			}, timeout.Token).ConfigureAwait(continueOnCapturedContext: false);
+		}
+		catch (Exception ex) when (ex is HttpRequestException || ex is TaskCanceledException)
+		{
+			// A brief FocusFense listener restart should not interrupt browser use.
+		}
+		finally
+		{
+			_foregroundSiteIngestGate.Release();
+		}
+	}
+
 	public void Dispose()
 	{
 		if (_ownsClient)
@@ -1038,3 +1152,6 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 		}
 	}
 }
+
+
+

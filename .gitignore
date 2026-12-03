@@ -4,11 +4,15 @@ obj/
 **/bin/
 **/obj/
 .vs/
+**/node_modules/
+**/target/
 
 # Private recovery evidence and machine coordination must never be published.
 /recovery/
 /task-notes/
+/task-artifacts/
 /work/
+/.codex/
 /RECOVERY_STATUS.json
 /AGENTS.md
 
@@ -21,5 +25,6 @@ obj/
 *.exe
 *.dll
 *.pdb
+*.bak-*
 **/.env
 **/.env.*

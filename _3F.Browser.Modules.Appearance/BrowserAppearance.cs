@@ -2,7 +2,7 @@ using System.Runtime.CompilerServices;
 
 namespace _3F.Browser.Modules.Appearance;
 
-internal sealed record BrowserAppearance(string AccentHex, string FontFamily, float FontSize, string? BackgroundImagePath, bool ShowShortcuts, bool ShowWidgets, string SearchProvider = "google", bool EnablePageContentScanning = false, bool EnableSearchResultScanning = true, bool EnableYoutubeFeedScanning = false, bool HideYoutubeResultsWhenBudgetExceeded = false)
+internal sealed record BrowserAppearance(string AccentHex, string FontFamily, float FontSize, string? BackgroundImagePath, bool ShowShortcuts, bool ShowWidgets, string SearchProvider = "google", bool EnablePageContentScanning = false, bool EnableSearchResultScanning = true, bool EnableYoutubeFeedScanning = false, bool HideYoutubeResultsWhenBudgetExceeded = false, bool NightMode = false)
 {
 	public static BrowserAppearance Default { get; } = new BrowserAppearance("#7950D9", "Segoe UI", 9.5f, null, ShowShortcuts: true, ShowWidgets: true);
 
@@ -21,5 +21,6 @@ internal sealed record BrowserAppearance(string AccentHex, string FontFamily, fl
 		EnableSearchResultScanning = original.EnableSearchResultScanning;
 		EnableYoutubeFeedScanning = original.EnableYoutubeFeedScanning;
 		HideYoutubeResultsWhenBudgetExceeded = original.HideYoutubeResultsWhenBudgetExceeded;
+		NightMode = original.NightMode;
 	}
 }

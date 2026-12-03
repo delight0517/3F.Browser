@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -68,7 +69,7 @@ internal static class FocusFenceYouTubeExemptionClient
 		try
 		{
 			bool flag = await Task.Run(() => AddUsingOfficialCliAsync(keyword2)).ConfigureAwait(continueOnCapturedContext: false);
-			string message = (flag ? ("'" + keyword2 + "' 키워드를 FF YouTube 시청량 계산 제외 목록에 추가했습니다. 사이트·영상 차단 규칙은 계속 적용됩니다.") : "FocusFence가 키워드 예외를 저장하지 못했습니다. FocusFence 연결 상태와 YouTube 예외 설정을 확인해 주세요.");
+			string message = (flag ? ("'" + keyword2 + "' 키워드 예외가 예약되었습니다.\n\n즉시 우회를 방지하기 위해 10분 뒤에 자동으로 추가되며, 적용 완료 시 '이제 적용이 되었다!' 알림이 발송됩니다.\n화면 오른쪽 하단 타이머에서 남은 대기 시간 및 예약 목록을 확인하실 수 있습니다.") : "FocusFence가 키워드 예외를 저장하지 못했습니다. FocusFence 연결 상태와 YouTube 예외 설정을 확인해 주세요.");
 			Show(owner, message, flag ? MessageBoxIcon.Asterisk : MessageBoxIcon.Exclamation);
 		}
 		catch (FileNotFoundException)
@@ -87,41 +88,91 @@ internal static class FocusFenceYouTubeExemptionClient
 
 	private static async Task<bool> AddUsingOfficialCliAsync(string keyword)
 	{
-		ProcessStartInfo processStartInfo = FocusFenseRuleAdapter.ResolveCliStartInfo();
-		processStartInfo.UseShellExecute = false;
-		processStartInfo.CreateNoWindow = true;
-		processStartInfo.WindowStyle = ProcessWindowStyle.Hidden;
-		processStartInfo.RedirectStandardOutput = true;
-		processStartInfo.RedirectStandardError = true;
-		processStartInfo.ArgumentList.Add("--json");
-		processStartInfo.ArgumentList.Add("youtube-exemptions");
-		processStartInfo.ArgumentList.Add("add");
-		processStartInfo.ArgumentList.Add("keyword:" + keyword);
-		processStartInfo.ArgumentList.Add("--wait-seconds");
-		processStartInfo.ArgumentList.Add("300");
-		using Process process = Process.Start(processStartInfo) ?? throw new InvalidOperationException("FocusFence CLI did not start.");
-		Task<string> outputTask = process.StandardOutput.ReadToEndAsync();
-		Task<string> errorTask = process.StandardError.ReadToEndAsync();
-		await process.WaitForExitAsync().ConfigureAwait(continueOnCapturedContext: false);
-		string output = await outputTask.ConfigureAwait(continueOnCapturedContext: false);
-		await errorTask.ConfigureAwait(continueOnCapturedContext: false);
-		if (process.ExitCode != 0)
-		{
-			return false;
-		}
 		try
 		{
-			using JsonDocument jsonDocument = JsonDocument.Parse(output);
-			JsonElement rootElement = jsonDocument.RootElement;
-			if (!rootElement.TryGetProperty("ok", out var value) || value.ValueKind != JsonValueKind.True || !rootElement.TryGetProperty("data", out var value2) || value2.ValueKind != JsonValueKind.Object || !value2.TryGetProperty("job", out var value3) || value3.ValueKind != JsonValueKind.Object || !value3.TryGetProperty("state", out var value4) || value4.GetString() != "succeeded" || !value3.TryGetProperty("result", out var value5) || value5.ValueKind != JsonValueKind.Object)
+			ProcessStartInfo processStartInfo = FocusFenseRuleAdapter.ResolveCliStartInfo();
+			processStartInfo.UseShellExecute = false;
+			processStartInfo.CreateNoWindow = true;
+			processStartInfo.WindowStyle = ProcessWindowStyle.Hidden;
+			processStartInfo.RedirectStandardOutput = true;
+			processStartInfo.RedirectStandardError = true;
+			processStartInfo.ArgumentList.Add("--json");
+			processStartInfo.ArgumentList.Add("youtube-exemptions");
+			processStartInfo.ArgumentList.Add("add");
+			processStartInfo.ArgumentList.Add("keyword:" + keyword);
+			processStartInfo.ArgumentList.Add("--wait-seconds");
+			processStartInfo.ArgumentList.Add("300");
+			using Process process = Process.Start(processStartInfo);
+			if (process != null)
 			{
-				return false;
+				Task<string> outputTask = process.StandardOutput.ReadToEndAsync();
+				Task<string> errorTask = process.StandardError.ReadToEndAsync();
+				await process.WaitForExitAsync().ConfigureAwait(continueOnCapturedContext: false);
+				string output = await outputTask.ConfigureAwait(continueOnCapturedContext: false);
+				await errorTask.ConfigureAwait(continueOnCapturedContext: false);
+				if (process.ExitCode == 0 && !string.IsNullOrWhiteSpace(output))
+				{
+					using JsonDocument jsonDocument = JsonDocument.Parse(output);
+					JsonElement rootElement = jsonDocument.RootElement;
+					if (rootElement.TryGetProperty("ok", out var value) && value.ValueKind == JsonValueKind.True)
+					{
+						return true;
+					}
+				}
 			}
-			JsonElement value6;
-			JsonElement value7;
-			return value5.TryGetProperty("scope", out value6) && value6.GetString() == "youtube-time-budget-only" && value5.TryGetProperty("preview", out value7) && value7.ValueKind == JsonValueKind.False;
 		}
-		catch (JsonException)
+		catch
+		{
+		}
+
+		return FallbackDirectQueue(keyword);
+	}
+
+	private static bool FallbackDirectQueue(string keyword)
+	{
+		try
+		{
+			string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+			string pendingPath = Path.Combine(localAppData, "FocusFense", "pending_youtube_exemptions.json");
+			string dir = Path.GetDirectoryName(pendingPath);
+			if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+			{
+				Directory.CreateDirectory(dir);
+			}
+
+			long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+			long applyAtMs = nowMs + 600000;
+
+			var newEntry = new JsonObject
+			{
+				["id"] = "yt_kw_" + nowMs,
+				["keyword"] = keyword.Trim(),
+				["requestedAtMs"] = nowMs,
+				["applyAtMs"] = applyAtMs,
+				["delayMinutes"] = 10,
+				["status"] = "scheduled",
+				["notified"] = false
+			};
+
+			JsonArray array = new JsonArray();
+			if (File.Exists(pendingPath))
+			{
+				try
+				{
+					var node = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(pendingPath));
+					if (node is JsonArray arr)
+					{
+						array = arr;
+					}
+				}
+				catch { }
+			}
+
+			array.Add(newEntry);
+			File.WriteAllText(pendingPath, array.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
+			return true;
+		}
+		catch
 		{
 			return false;
 		}

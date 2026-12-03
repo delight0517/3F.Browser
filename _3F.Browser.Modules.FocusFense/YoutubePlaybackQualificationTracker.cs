@@ -23,31 +23,43 @@ internal sealed class YoutubePlaybackQualificationTracker
 			Reset();
 			return 0L;
 		}
-		bool flag;
-		switch (observationOutcome)
-		{
-		case "first-sample":
-		case "document-changed":
-		case "video-changed":
-			flag = true;
-			break;
-		default:
-			flag = false;
-			break;
-		}
-		if (flag)
+		if (observationOutcome == "first-sample" || observationOutcome == "document-changed")
 		{
 			Begin(documentId, videoId);
 			return 0L;
 		}
-		if (observationOutcome != "verified-playback" || verifiedElapsedMilliseconds <= 0)
+		if (observationOutcome == "video-changed")
+		{
+			if (_documentId != documentId)
+			{
+				Begin(documentId, videoId);
+			}
+			else
+			{
+				_videoId = videoId;
+			}
+			return 0L;
+		}
+		if (observationOutcome == "media-seeking"
+			|| observationOutcome == "media-not-ready"
+			|| observationOutcome == "media-position-jumped"
+			|| observationOutcome == "media-position-did-not-advance"
+			|| observationOutcome == "verified-duration-zero")
+		{
+			return 0L;
+		}
+		if ((observationOutcome != "verified-playback" && observationOutcome != "verified-seek-playback") || verifiedElapsedMilliseconds <= 0)
 		{
 			Reset();
 			return 0L;
 		}
-		if (_documentId != documentId || _videoId != videoId)
+		if (_documentId != documentId)
 		{
 			Begin(documentId, videoId);
+		}
+		else if (_videoId != videoId)
+		{
+			_videoId = videoId;
 		}
 		long verifiedMilliseconds = _verifiedMilliseconds;
 		_verifiedMilliseconds = ((verifiedMilliseconds > long.MaxValue - verifiedElapsedMilliseconds) ? long.MaxValue : (verifiedMilliseconds + verifiedElapsedMilliseconds));

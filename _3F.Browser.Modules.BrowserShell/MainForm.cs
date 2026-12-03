@@ -35,7 +35,7 @@ using _3F.Browser.Modules.QA;
 
 namespace _3F.Browser.Modules.BrowserShell;
 
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
 	private struct NativeWindowRect
 	{
@@ -88,6 +88,10 @@ internal sealed class MainForm : Form
 		public string? YoutubeDocumentNonce { get; set; }
 
 		public string? WebtoonDocumentNonce { get; set; }
+
+		public string? PendingAgentUploadFile { get; set; }
+
+		public bool RestoredAutoplayBlocked { get; set; }
 
 		public BrowserTab(string title, ChromiumWebBrowser? browser, bool startPage, bool agentOwned = false, bool focusFensePolicyControl = false)
 		{
@@ -178,11 +182,43 @@ internal sealed class MainForm : Form
 
 	private readonly Panel _content = new Panel();
 
+	private readonly Panel _workspaceHost = new Panel();
+
+	private readonly Panel _aiAsidePanel = new Panel();
+
+	private readonly Splitter _aiAsideSplitter = new Splitter();
+
+	private ChromiumWebBrowser? _aiAsideBrowser;
+
+	private CheckBox? _aiIsolateCheckBox;
+
+	private ComboBox? _aiProviderCombo;
+
+	private Button? _nightModeButton;
+
+	private Label? _aiAsideStatusLabel;
+
+	private string _selectedAiProvider = "onlychat";
+
+	private string? _lastAiOnlyChatSessionId;
+
+	private string? _lastAiExternalUrl;
+
+	private bool _savedAiAsideOpen;
+
+	private bool _aiIsolateToAgentTabOnly = true;
+
+	private List<string> _pendingAsideDragPaths = new List<string>();
+
+	internal bool AiIsolateToAgentTabOnly => _aiIsolateToAgentTabOnly;
+
 	private readonly List<BrowserTab> _browserTabs = new List<BrowserTab>();
 
 	private readonly Dictionary<ChromiumWebBrowser, SitePermissionHandler> _sitePermissionHandlers = new Dictionary<ChromiumWebBrowser, SitePermissionHandler>();
 
 	private BrowserAppearance _appearance;
+
+	private readonly WebAppSpec? _appSpec;
 
 	private BrowserTab? _active;
 
@@ -287,7 +323,7 @@ internal sealed class MainForm : Form
 
 	private readonly System.Windows.Forms.Timer _sharedBudgetSyncTimer = new System.Windows.Forms.Timer
 	{
-		Interval = 300000
+		Interval = 15000
 	};
 
 	private readonly bool _sessionPersistenceEnabled;
@@ -318,6 +354,9 @@ internal sealed class MainForm : Form
 
 	[DllImport("user32.dll", EntryPoint = "SendMessageW")]
 	private static extern nint SendWindowMessage(nint hWnd, uint message, nint wParam, nint lParam);
+
+	[DllImport("user32.dll")]
+	private static extern bool ReleaseCapture();
 
 	[DllImport("user32.dll", SetLastError = true)]
 	private static extern bool GetWindowRect(nint hWnd, out NativeWindowRect rect);
@@ -365,10 +404,70 @@ internal sealed class MainForm : Form
 		}
 	}
 
-	public MainForm(string dataRoot, BrowserAppearance appearance, FocusFenseRuleAdapter rules, BrowserDesignTokens theme, bool enableOnlyChatBridgeForQa = false, string? initialUrl = null, bool backgroundQaMode = false, MainForm? sharedWindowOwner = null, bool enableSessionPersistenceForQa = false, bool dailyYoutubeBudgetQa = false, string? sessionWindowId = null, BrowserSessionStore.Snapshot? restoredSession = null, bool youtubeAccountSyncSmoke = false, bool qaAllowNewWindowCreation = false, bool privateBrowsing = false, bool qaLinkContextMenuSmoke = false, bool qaPermissionSmoke = false, bool qaToolbarLayoutSmoke = false, bool qaYoutubeLeaseFlowSmoke = false, bool qaExtensionStartupSmoke = false)
+	private void InstallCurrentPageAsWebApp()
+	{
+		string? currentUrl = _active?.Browser?.Address;
+		if (string.IsNullOrWhiteSpace(currentUrl) || (!currentUrl.StartsWith("http://", StringComparison.OrdinalIgnoreCase) && !currentUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
+		{
+			currentUrl = "https://music.youtube.com/";
+		}
+		string? pageTitle = _active?.Title;
+		if (string.IsNullOrWhiteSpace(pageTitle) || pageTitle.Equals("New Tab", StringComparison.OrdinalIgnoreCase))
+		{
+			pageTitle = null;
+		}
+		try
+		{
+			(WebAppSpec spec, string desktopShortcut, _) = WebAppInstaller.InstallWebApp(_dataRoot, currentUrl, pageTitle);
+			DialogResult dr = MessageBox.Show(
+				this,
+				$"'{spec.Name}' 앱이 설치되었습니다.\n\n바탕화면 바로가기:\n{desktopShortcut}\n\n허용 도메인: {string.Join(", ", spec.AllowedTopLevelHosts)}\n지금 바로 전용 앱 창으로 실행할까요?",
+				"3F 앱 설치 완료",
+				MessageBoxButtons.YesNo,
+				MessageBoxIcon.Information);
+			if (dr == DialogResult.Yes)
+			{
+				OpenWebAppWindow(spec.StartUrl, spec.Id, spec.Name);
+			}
+		}
+		catch (Exception ex)
+		{
+			MessageBox.Show(this, "앱 설치에 실패했습니다: " + ex.Message, "3F 앱 설치 오류", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+		}
+	}
+
+	public void OpenWebAppWindow(string? appUrl, string? appId, string? appName)
+	{
+		if (InvokeRequired)
+		{
+			BeginInvoke(new Action(() => OpenWebAppWindow(appUrl, appId, appName)));
+			return;
+		}
+		try
+		{
+			WebAppSpec? spec = WebAppInstaller.TryLoadSpec(_dataRoot, appId, appUrl, appName);
+			if (spec == null)
+			{
+				return;
+			}
+			MainForm appWindow = new MainForm(_dataRoot, _appearance, _rules, BrowserDesignTokens.Current, enableOnlyChatBridgeForQa: false, spec.StartUrl, _backgroundQaMode, _sharedWindowOwner ?? this, enableSessionPersistenceForQa: false, dailyYoutubeBudgetQa: false, null, null, youtubeAccountSyncSmoke: false, _qaAllowNewWindowCreation, privateBrowsing: false, appSpec: spec);
+			appWindow.Show();
+			appWindow.BringToFront();
+			appWindow.Activate();
+			SetForegroundWindow(appWindow.Handle);
+			Program.QaLog($"OpenWebAppWindow opened id={spec.Id} url={spec.StartUrl}");
+		}
+		catch (Exception ex)
+		{
+			Program.QaLog($"OpenWebAppWindow failed: {ex.Message}");
+		}
+	}
+
+	public MainForm(string dataRoot, BrowserAppearance appearance, FocusFenseRuleAdapter rules, BrowserDesignTokens theme, bool enableOnlyChatBridgeForQa = false, string? initialUrl = null, bool backgroundQaMode = false, MainForm? sharedWindowOwner = null, bool enableSessionPersistenceForQa = false, bool dailyYoutubeBudgetQa = false, string? sessionWindowId = null, BrowserSessionStore.Snapshot? restoredSession = null, bool youtubeAccountSyncSmoke = false, bool qaAllowNewWindowCreation = false, bool privateBrowsing = false, bool qaLinkContextMenuSmoke = false, bool qaPermissionSmoke = false, bool qaToolbarLayoutSmoke = false, bool qaYoutubeLeaseFlowSmoke = false, bool qaExtensionStartupSmoke = false, WebAppSpec? appSpec = null)
 	{
 		_dataRoot = dataRoot;
 		_appearance = appearance;
+		_appSpec = appSpec;
 		_rules = rules;
 		_privateBrowsing = privateBrowsing;
 		_sharedWindowOwner = sharedWindowOwner?._sharedWindowOwner ?? sharedWindowOwner;
@@ -482,6 +581,10 @@ internal sealed class MainForm : Form
 			{
 				EnsureFocusFenseDnrControlTab();
 			}
+			foreach (BrowserTab item in _browserTabs.ToArray())
+			{
+				EnsureBackgroundTabInitialized(item);
+			}
 			if (_ownsSharedServices)
 			{
 				foreach (MainForm item in _restoredWindowsToShow)
@@ -494,13 +597,24 @@ internal sealed class MainForm : Form
 				_restoredWindowsToShow.Clear();
 				if (!_backgroundQaMode)
 				{
+					ThreeFAutoUpdater.StartBackgroundCheck(this);
 					Activate();
 				}
 			}
 			if (_ownsSharedServices && !_backgroundQaMode)
 			{
 				_sharedBudgetSyncTimer.Start();
-				SyncSharedViewingBudgetsAsync();
+				SyncSharedViewingBudgetsAsync(force: true);
+				if (_savedAiAsideOpen && !_aiAsidePanel.Visible)
+				{
+					BeginInvoke(delegate
+					{
+						if (!base.IsDisposed && !_aiAsidePanel.Visible)
+						{
+							OpenOnlyChatAi();
+						}
+					});
+				}
 			}
 		};
 		base.Activated += delegate
@@ -537,7 +651,7 @@ internal sealed class MainForm : Form
 				return;
 			}
 		}
-		if (message.Msg == 132 && !_chromeFullscreen && base.WindowState == FormWindowState.Normal)
+		if (message.Msg == 132 && !_chromeFullscreen && (base.WindowState == FormWindowState.Normal || base.WindowState == FormWindowState.Maximized))
 		{
 			short x = (short)message.LParam;
 			short y = (short)((long)message.LParam >> 16);
@@ -575,6 +689,27 @@ internal sealed class MainForm : Form
 
 	protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
 	{
+		if ((keyData & Keys.KeyCode) == Keys.ProcessKey)
+		{
+			return base.ProcessCmdKey(ref msg, keyData);
+		}
+		if (keyData == (Keys.Control | Keys.V) && _aiAsidePanel.Visible && _aiAsideBrowser != null && (_aiAsideBrowser.ContainsFocus || _aiAsidePanel.ContainsFocus))
+		{
+			if (Clipboard.ContainsFileDropList())
+			{
+				System.Collections.Specialized.StringCollection files = Clipboard.GetFileDropList();
+				if (files != null && files.Count > 0)
+				{
+					HandleAiAsideFileDropPaste(files);
+					return true;
+				}
+			}
+			if (Clipboard.ContainsImage())
+			{
+				SaveAiAsideClipboardImageHint();
+			}
+			return false;
+		}
 		if (!HandleBrowserShortcut(keyData))
 		{
 			return base.ProcessCmdKey(ref msg, keyData);
@@ -623,6 +758,18 @@ internal sealed class MainForm : Form
 		bool flag = (keyData & Keys.Control) != 0;
 		bool flag2 = (keyData & Keys.Shift) != 0;
 		Keys keys = keyData & Keys.KeyCode;
+		if (BrowserShortcutRouter.TryGetZoomDelta(keyData, out double zoomDelta))
+		{
+			ChangeZoom(zoomDelta);
+			return true;
+		}
+		if (_appSpec != null)
+		{
+			if (keys == Keys.F12 || (flag && flag2 && (keys == Keys.I || keys == Keys.J || keys == Keys.C || keys == Keys.N || keys == Keys.T)) || (flag && !flag2 && (keys == Keys.T || keys == Keys.N || keys == Keys.L || keys == Keys.E || keys == Keys.U || keys == Keys.F6)))
+			{
+				return true;
+			}
+		}
 		if (!BrowserShortcutRouter.IsRouted(keyData))
 		{
 			return false;
@@ -791,28 +938,6 @@ internal sealed class MainForm : Form
 			_active?.Browser?.GetBrowser()?.GetHost()?.SetZoomLevel(0.0);
 			return true;
 		}
-		flag3 = flag;
-		if (flag3)
-		{
-			bool flag4 = ((keys == Keys.Add || keys == Keys.Oemplus) ? true : false);
-			flag3 = flag4;
-		}
-		if (flag3)
-		{
-			ChangeZoom(flag2 ? 0.1 : 0.1);
-			return true;
-		}
-		flag3 = flag;
-		if (flag3)
-		{
-			bool flag4 = ((keys == Keys.Subtract || keys == Keys.OemMinus) ? true : false);
-			flag3 = flag4;
-		}
-		if (flag3)
-		{
-			ChangeZoom(-0.1);
-			return true;
-		}
 		switch (keyData)
 		{
 		case Keys.Left | Keys.Alt:
@@ -891,7 +1016,7 @@ internal sealed class MainForm : Form
 		}
 		_layout.ColumnStyles[0].Width = _savedFullscreenRailWidth;
 		_layout.Padding = _savedFullscreenLayoutPadding;
-		_status.Visible = _savedFullscreenStatusVisible;
+		_status.Visible = false;
 		base.FormBorderStyle = _savedFullscreenBorderStyle;
 		base.Bounds = _savedFullscreenBounds;
 		if (_savedFullscreenWindowState == FormWindowState.Maximized)
@@ -931,6 +1056,10 @@ internal sealed class MainForm : Form
 		});
 		AddGlyph(flowLayoutPanel, "☆", "Bookmarks", ShowBookmarks);
 		AddGlyph(flowLayoutPanel, "◷", "History", ShowHistory);
+		AddGlyph(flowLayoutPanel, "⊘", "와일드카드 차단하기", () =>
+		{
+			ShowWildcardBlockDialog();
+		});
 		AddGlyph(flowLayoutPanel, "✦", "Only Chat", delegate
 		{
 			OpenOnlyChat();
@@ -938,7 +1067,24 @@ internal sealed class MainForm : Form
 		AddGlyph(flowLayoutPanel, "⚙", "Appearance", OpenAppearance);
 		_layout.Controls.Add(flowLayoutPanel, 0, 0);
 		_layout.SetRowSpan(flowLayoutPanel, 4);
-		Panel obj = new Panel
+		CaptionDragPanel.AttachDragSurface(flowLayoutPanel);
+		if (_appSpec != null)
+		{
+			_layout.ColumnStyles[0].Width = 0f;
+			flowLayoutPanel.Visible = false;
+			Text = $"{_appSpec.Name} — 3F App";
+			try
+			{
+				if (!string.IsNullOrWhiteSpace(_appSpec.IconPath) && File.Exists(_appSpec.IconPath))
+				{
+					Icon = new Icon(_appSpec.IconPath);
+				}
+			}
+			catch
+			{
+			}
+		}
+		Panel obj = new CaptionDragPanel
 		{
 			Dock = DockStyle.Fill,
 			Padding = new Padding(8, 0, 8, 0)
@@ -948,7 +1094,7 @@ internal sealed class MainForm : Form
 		Panel tabRow = panel;
 		_tabs.Dock = DockStyle.None;
 		_tabs.WrapContents = false;
-		_tabs.AutoScroll = true;
+		_tabs.AutoScroll = false;
 		_tabs.Margin = Padding.Empty;
 		_tabs.FlowDirection = FlowDirection.LeftToRight;
 		_newTabButton.Text = "+";
@@ -987,6 +1133,29 @@ internal sealed class MainForm : Form
 		int num2 = Math.Max(18, (int)Math.Ceiling((float)SystemInformation.HorizontalScrollBarHeight / num));
 		int num3 = _newTabButton.Height + num2 + 8;
 		_layout.RowStyles[0].Height = Math.Max(num3, Math.Max(_layout.RowStyles[0].Height, _windowControls.Controls.Cast<Control>().Max((Control control) => control.PreferredSize.Height + control.Margin.Vertical)));
+		if (_appSpec != null)
+		{
+			_tabs.Visible = false;
+			_newTabButton.Visible = false;
+			_toolbar.Visible = false;
+			_bookmarks.Visible = false;
+			_layout.RowStyles[0].Height = 36f;
+			_layout.RowStyles[1].Height = 0f;
+			_layout.RowStyles[2].Height = 0f;
+			Label appTitleLabel = new Label
+			{
+				Text = $"  {_appSpec.Name}  ·  3F App (잠금 모드)",
+				Dock = DockStyle.Left,
+				AutoSize = true,
+				ForeColor = BrowserDesignTokens.Current.Text,
+				BackColor = Color.Transparent,
+				Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+				TextAlign = ContentAlignment.MiddleLeft,
+				Padding = new Padding(4, 8, 8, 0)
+			};
+			CaptionDragPanel.AttachDragSurface(appTitleLabel);
+			tabRow.Controls.Add(appTitleLabel);
+		}
 		tabRow.Controls.Add(_tabs);
 		tabRow.Controls.Add(_newTabButton);
 		tabRow.Controls.Add(_windowControls);
@@ -995,6 +1164,10 @@ internal sealed class MainForm : Form
 			LayoutTabStrip(tabRow);
 		};
 		_layout.Controls.Add(tabRow, 1, 0);
+		CaptionDragPanel.AttachDragSurface(_tabs);
+		CaptionDragPanel.AttachDragSurface(_windowControls);
+		CaptionDragPanel.AttachDragSurface(_toolbar);
+		CaptionDragPanel.AttachDragSurface(_layout);
 		LayoutTabStrip(tabRow);
 		base.SizeChanged += delegate
 		{
@@ -1002,7 +1175,7 @@ internal sealed class MainForm : Form
 		};
 		BufferedTableLayoutPanel toolbar = _toolbar;
 		toolbar.Dock = DockStyle.Fill;
-		toolbar.ColumnCount = 9;
+		toolbar.ColumnCount = 10;
 		toolbar.RowCount = 1;
 		toolbar.Padding = new Padding(8, 4, 8, 5);
 		toolbar.BackColor = BrowserDesignTokens.Current.Canvas;
@@ -1016,6 +1189,7 @@ internal sealed class MainForm : Form
 		toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 40f));
 		toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 40f));
 		toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 38f));
+		toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 36f));
 		Button button = IconButton("‹", "Back (Alt+Left)");
 		button.Click += delegate
 		{
@@ -1096,6 +1270,12 @@ internal sealed class MainForm : Form
 			OpenOnlyChatAi();
 		};
 		toolbar.Controls.Add(button7, 8, 0);
+		_nightModeButton = IconButton(_appearance.NightMode ? "☀" : "🌙", "밤 모드 켜기/끄기");
+		_nightModeButton.Click += delegate
+		{
+			ToggleNightMode();
+		};
+		toolbar.Controls.Add(_nightModeButton, 9, 0);
 		_layout.Controls.Add(toolbar, 1, 1);
 		Panel panel2 = new Panel
 		{
@@ -1112,12 +1292,20 @@ internal sealed class MainForm : Form
 		_content.Dock = DockStyle.Fill;
 		_content.Margin = Padding.Empty;
 		_content.Padding = Padding.Empty;
-		_layout.Controls.Add(_content, 1, 3);
+		_workspaceHost.Dock = DockStyle.Fill;
+		_workspaceHost.Margin = Padding.Empty;
+		_workspaceHost.Padding = Padding.Empty;
+		InitializeAiAsidePanel();
+		_workspaceHost.Controls.Add(_content);
+		_workspaceHost.Controls.Add(_aiAsideSplitter);
+		_workspaceHost.Controls.Add(_aiAsidePanel);
+		_layout.Controls.Add(_workspaceHost, 1, 3);
 		_status.Text = "3F · preparing";
 		_status.Dock = DockStyle.Bottom;
 		_status.Height = 22;
 		_status.TextAlign = ContentAlignment.MiddleLeft;
 		_status.Padding = new Padding(8, 0, 0, 0);
+		_status.Visible = false;
 		base.Controls.Add(_status);
 		_status.BringToFront();
 	}
@@ -1431,9 +1619,23 @@ internal sealed class MainForm : Form
 			int num4 = Math.Max(0, num2 - num3);
 			int num5 = Math.Min(ScaleChromeMetricForDpi(16, base.DeviceDpi), num4);
 			int val3 = Math.Max(0, num4 - num5);
-			int val4 = (from Control control in _tabs.Controls
-				where control != _newTabButton
-				select control).Sum((Control control) => control.Width + control.Margin.Horizontal);
+			List<Control> tabButtons = _tabs.Controls.Cast<Control>().Where((Control c) => c != _newTabButton && c.Visible).ToList();
+			if (tabButtons.Count > 0)
+			{
+				int maxTabWidth = ScaleChromeMetricForDpi(238, base.DeviceDpi);
+				int minTabWidth = ScaleChromeMetricForDpi(84, base.DeviceDpi);
+				int perTabGap = tabButtons[0].Margin.Horizontal;
+				int availablePerTab = Math.Max(minTabWidth, (val3 / tabButtons.Count) - perTabGap);
+				int targetTabWidth = Math.Clamp(availablePerTab, minTabWidth, maxTabWidth);
+				foreach (Control tb in tabButtons)
+				{
+					if (tb.Width != targetTabWidth)
+					{
+						tb.Width = targetTabWidth;
+					}
+				}
+			}
+			int val4 = tabButtons.Sum((Control control) => control.Width + control.Margin.Horizontal);
 			int width = Math.Min(val3, val4);
 			_tabs.SetBounds(displayRectangle.Left, displayRectangle.Top, width, displayRectangle.Height);
 			int height = Math.Min(displayRectangle.Height, (int)Math.Round((double)(34 * base.DeviceDpi) / 96.0));
@@ -1610,9 +1812,38 @@ internal sealed class MainForm : Form
 		{
 			ActivateTab(tab);
 		}
+		else if (!agentOwned && !focusFensePolicyControl)
+		{
+			EnsureBackgroundTabInitialized(tab);
+		}
 		if (!agentOwned)
 		{
 			MarkSessionDirty();
+		}
+	}
+
+	private void EnsureBackgroundTabInitialized(BrowserTab tab)
+	{
+		if (base.IsDisposed || !base.IsHandleCreated || tab.AgentOwned || tab.FocusFensePolicyControl)
+		{
+			return;
+		}
+		ChromiumWebBrowser browser = tab.Browser;
+		if (browser == null || browser.IsDisposed)
+		{
+			return;
+		}
+		if (tab.Surface.Size != _content.ClientSize && _content.ClientSize.Width > 0 && _content.ClientSize.Height > 0)
+		{
+			tab.Surface.Size = _content.ClientSize;
+		}
+		if (!tab.Surface.IsHandleCreated)
+		{
+			_ = tab.Surface.Handle;
+		}
+		if (!browser.IsHandleCreated)
+		{
+			_ = browser.Handle;
 		}
 	}
 
@@ -1682,6 +1913,16 @@ internal sealed class MainForm : Form
 				return;
 			}
 			_tabDragStarted = true;
+		}
+		int userTabCount = _browserTabs.Count((BrowserTab item) => !item.AgentOwned);
+		Point tabsPointer = _tabs.PointToClient(screenPoint);
+		bool draggedOutsideTabsVertically = tabsPointer.Y < -4 || tabsPointer.Y > _tabs.Height + 4;
+		if (!_chromeFullscreen && (userTabCount <= 1 || draggedOutsideTabsVertically))
+		{
+			EndUserTabDrag(tab);
+			ReleaseCapture();
+			SendWindowMessage(base.Handle, 0x00A1u, 2, 0);
+			return;
 		}
 		ReorderUserTabAtPointer(tab, screenPoint);
 	}
@@ -1783,6 +2024,7 @@ internal sealed class MainForm : Form
 		{
 			value.Dispose();
 		}
+		CleanupControlTabResources(tab);
 		tab.Surface.Dispose();
 		tab.Button.Dispose();
 		BrowserTab[] array3 = _browserTabs.Where((BrowserTab item) => !item.AgentOwned).ToArray();
@@ -1919,7 +2161,7 @@ internal sealed class MainForm : Form
 					bool statisticsExempt = rootElement.TryGetProperty("statisticsExempt", out value) && value.ValueKind == JsonValueKind.True;
 					if (string.Equals(documentId, tab2.YoutubeDocumentNonce, StringComparison.Ordinal) && Uri.TryCreate(browser2.GetBrowser()?.MainFrame?.Url, UriKind.Absolute, out Uri result7))
 					{
-						bool num = result7.Scheme == Uri.UriSchemeHttps && (result7.IdnHost.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) || result7.IdnHost.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase));
+						bool num = result7.Scheme == Uri.UriSchemeHttps && !IsYouTubeMusicHost(result7.IdnHost) && (result7.IdnHost.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) || result7.IdnHost.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase));
 						bool flag2 = _qaYoutubeLeaseFlowSmoke && result7.Scheme == "data";
 						if (num || flag2)
 						{
@@ -1944,7 +2186,7 @@ internal sealed class MainForm : Form
 									else
 									{
 										bool flag3 = !_backgroundQaMode && tab2 == _active && base.Visible && base.WindowState != FormWindowState.Minimized;
-										bool flag4 = playing && visible && !seeking && !ad && ready;
+										bool flag4 = playing && visible && !ad;
 										if (!flag4)
 										{
 											tab2.YoutubeQualification.Reset();
@@ -1982,10 +2224,65 @@ internal sealed class MainForm : Form
 			{
 			}
 		};
+		browser2.FrameLoadStart += delegate(object? _, FrameLoadStartEventArgs e)
+		{
+			if (e.Frame.IsMain && _appearance.NightMode)
+			{
+				SetEmulatedColorScheme(browser2, dark: true);
+			}
+		};
 		browser2.FrameLoadEnd += delegate(object? _, FrameLoadEndEventArgs e)
 		{
 			if (e.Frame.IsMain && Uri.TryCreate(e.Url, UriKind.Absolute, out Uri result5))
 			{
+				if (tab2.RestoredAutoplayBlocked)
+				{
+					tab2.RestoredAutoplayBlocked = false;
+					try
+					{
+						e.Frame.ExecuteJavaScriptAsync(@"(() => {
+  if (window.__3fRestorePauseInstalled) return;
+  window.__3fRestorePauseInstalled = true;
+  let userActivated = false;
+  const unlock = () => { userActivated = true; };
+  for (const ev of ['pointerdown', 'mousedown', 'keydown', 'touchstart']) {
+    window.addEventListener(ev, unlock, { capture: true, once: true });
+  }
+  const origPlay = HTMLMediaElement.prototype.play;
+  HTMLMediaElement.prototype.play = function (...args) {
+    if (!userActivated) {
+      try { this.pause(); } catch {}
+      return Promise.reject(new DOMException('Restored tab autoplay blocked until user gesture', 'NotAllowedError'));
+    }
+    return origPlay.apply(this, args);
+  };
+  const pauseAll = () => {
+    if (userActivated) return;
+    document.querySelectorAll('video, audio').forEach((m) => {
+      if (!m.paused) { try { m.pause(); } catch {} }
+    });
+  };
+  pauseAll();
+  for (const evt of ['play', 'playing', 'canplay']) {
+    document.addEventListener(evt, (ev) => {
+      if (!userActivated && ev.target instanceof HTMLMediaElement) {
+        try { ev.target.pause(); } catch {}
+      }
+    }, true);
+  }
+})();", "3f://restore-pause-guard.js");
+					}
+					catch
+					{
+					}
+				}
+				if (result5.Scheme == Uri.UriSchemeHttp || result5.Scheme == Uri.UriSchemeHttps)
+				{
+					if (_appearance.NightMode)
+					{
+						_ = ApplyNightModeToBrowserAsync(browser2);
+					}
+				}
 				bool flag;
 				switch (result5.Scheme)
 				{
@@ -2008,7 +2305,7 @@ internal sealed class MainForm : Form
 				{
 					string text3 = Guid.NewGuid().ToString("N");
 					tab2.YoutubeDocumentNonce = text3;
-					string code = $"(() => {{\r\n  const state = window.__3fYoutubeBudgetObserverState || (window.__3fYoutubeBudgetObserverState = {{samplingMode:'media-events',timeupdateBound:true,sampleCount:0,lastSampleAt:0,lastSampleEvent:''}});\r\n  state.documentId = '{text3}';\r\n  if (window.__3fYoutubeBudgetObserverInstalled) return;\r\n  window.__3fYoutubeBudgetObserverInstalled = true;\r\n  window.__3fYoutubeBudgetExemptTitleKeywords = {JsonSerializer.Serialize(_youtubeBudgetSync.StatisticsExemptTitleKeywords)};\r\n  const normalizeTitle = value => String(value || '').normalize('NFKC').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').replace(/\\s+/g, ' ').trim().toLowerCase();\r\n  const isStatisticsExempt = () => {{\r\n    const heading = document.querySelector('h1.ytd-watch-metadata yt-formatted-string,h1.title yt-formatted-string');\r\n    const meta = document.querySelector('meta[name=\"title\"]');\r\n    const title = normalizeTitle(heading?.textContent || meta?.content || document.title.replace(/\\s*-\\s*YouTube\\s*$/i,''));\r\n    return title.length > 0 && (window.__3fYoutubeBudgetExemptTitleKeywords || []).some(keyword => {{\r\n      const normalized = normalizeTitle(keyword); return normalized.length >= 2 && title.includes(normalized);\r\n    }});\r\n  }};\r\n  let last = 0, video = null;\r\n  const sample = (event) => {{\r\n    const current = event?.target instanceof HTMLVideoElement ? event.target : video?.isConnected ? video : document.querySelector('video.html5-main-video, video');\r\n    video = current;\r\n    if (!video || !video.isConnected) return;\r\n    const now = performance.now();\r\n    const lifecycle = ['play','playing','pause','ended','seeking','seeked','emptied','waiting'].includes(event?.type);\r\n    if (!lifecycle && now - last < 950) return;\r\n    last = now;\r\n    state.sampleCount++;\r\n    state.lastSampleAt = now;\r\n    state.lastSampleEvent = event?.type || 'visibilitychange';\r\n    const ad = !!(document.querySelector('.ad-showing, .ytp-ad-module') && document.querySelector('.ad-showing'));\r\n    const id = {"(()=>{const u=new URL(location.href);return u.searchParams.get('v')||u.pathname.match(/^\\/(?:shorts|live|embed)\\/([^/?#]+)/)?.[1]||'';})()"};\r\n    CefSharp.PostMessage(JSON.stringify({{type:'3f-youtube-playback-v1', documentId:state.documentId, videoId:id,\r\n      monotonicMs:Math.floor(now), positionSeconds:video.currentTime, playbackRate:video.playbackRate,\r\n      visible:document.visibilityState === 'visible', playing:!video.paused && !video.ended,\r\n      seeking:video.seeking, adShowing:ad, ready:video.readyState >= 2, statisticsExempt:isStatisticsExempt()}}));\r\n  }};\r\n  sample();\r\n  for (const type of ['timeupdate','play','playing','pause','ended','seeking','seeked','ratechange','emptied','waiting']) document.addEventListener(type, sample, true);\r\n  document.addEventListener('visibilitychange', sample, true);\r\n}})();";
+					string code = $"(() => {{\r\n  const state = window.__3fYoutubeBudgetObserverState || (window.__3fYoutubeBudgetObserverState = {{samplingMode:'media-events',timeupdateBound:true,sampleCount:0,lastSampleAt:0,lastSampleEvent:''}});\r\n  state.documentId = '{text3}';\r\n  if (window.__3fYoutubeBudgetObserverInstalled) return;\r\n  window.__3fYoutubeBudgetObserverInstalled = true;\r\n  window.__3fYoutubeBudgetExemptTitleKeywords = {JsonSerializer.Serialize(_youtubeBudgetSync.StatisticsExemptTitleKeywords)};\r\n  const normalizeTitle = value => String(value || '').normalize('NFKC').replace(/[\\u200B-\\u200D\\uFEFF]/g, '').replace(/\\s+/g, ' ').trim().toLowerCase();\r\n  const isStatisticsExempt = () => {{\r\n    const heading = document.querySelector('h1.ytd-watch-metadata yt-formatted-string,h1.title yt-formatted-string');\r\n    const meta = document.querySelector('meta[name=\"title\"]');\r\n    const title = normalizeTitle(heading?.textContent || meta?.content || document.title.replace(/\\s*-\\s*YouTube\\s*$/i,''));\r\n    if (title.length === 0) return false;\r\n    const baseKws = ['모델링', '3d', '3d max', '3d 맥스', '3ds max', '3d맥스', 'blender', '블랜더', '블렌더'];\r\n    const allKws = [...baseKws, ...(window.__3fYoutubeBudgetExemptTitleKeywords || [])];\r\n    return allKws.some(keyword => {{\r\n      const normalized = normalizeTitle(keyword); return normalized.length >= 2 && title.includes(normalized);\r\n    }});\r\n  }};\r\n  window.__3fIsVideoExempt = isStatisticsExempt;\r\n  let last = 0, video = null;\r\n  const sample = (event) => {{\r\n    const current = event?.target instanceof HTMLVideoElement ? event.target : video?.isConnected ? video : document.querySelector('video.html5-main-video, video');\r\n    video = current;\r\n    if (!video || !video.isConnected) return;\r\n    const now = performance.now();\r\n    const lifecycle = ['play','playing','pause','ended','seeking','seeked','emptied','waiting'].includes(event?.type);\r\n    if (!lifecycle && now - last < 950) return;\r\n    last = now;\r\n    state.sampleCount++;\r\n    state.lastSampleAt = now;\r\n    state.lastSampleEvent = event?.type || 'visibilitychange';\r\n    const ad = !!(document.querySelector('.ad-showing, .ytp-ad-module') && document.querySelector('.ad-showing'));\r\n    const id = {"(()=>{const u=new URL(location.href);return u.searchParams.get('v')||u.pathname.match(/^\\/(?:shorts|live|embed)\\/([^/?#]+)/)?.[1]||'';})()"};\r\n    CefSharp.PostMessage(JSON.stringify({{type:'3f-youtube-playback-v1', documentId:state.documentId, videoId:id,\r\n      monotonicMs:Math.floor(now), positionSeconds:video.currentTime, playbackRate:video.playbackRate,\r\n      visible:document.visibilityState === 'visible', playing:!video.paused && !video.ended,\r\n      seeking:video.seeking, adShowing:ad, ready:video.readyState >= 2, statisticsExempt:isStatisticsExempt()}}));\r\n  }};\r\n  sample();\r\n  for (const type of ['timeupdate','play','playing','pause','ended','seeking','seeked','ratechange','emptied','waiting']) document.addEventListener(type, sample, true);\r\n  document.addEventListener('visibilitychange', sample, true);\r\n}})();";
 					try
 					{
 						e.Frame.ExecuteJavaScriptAsync(code, "3f://youtube-budget-observer.js");
@@ -2019,7 +2316,7 @@ internal sealed class MainForm : Form
 					try
 					{
 						_ = InstallYoutubeBudgetPageModuleAsync(tab2, browser2, e.Url);
-						_ = SyncYoutubeBudgetAndEnforceAsync(tab2, browser2);
+						_ = SyncYoutubeBudgetAndEnforceAsync(tab2, browser2, allowAccountSyncInQa: false, urgentFlush: true);
 					}
 					catch (Exception ex2)
 					{
@@ -2079,6 +2376,10 @@ internal sealed class MainForm : Form
 				{
 					tab2.Title = (string.IsNullOrWhiteSpace(e.Title) ? "3F" : e.Title);
 					RefreshTabLabel(tab2);
+					if (_active == tab2)
+					{
+						UpdateHostWindowTitle();
+					}
 				}
 			});
 		};
@@ -2108,6 +2409,10 @@ internal sealed class MainForm : Form
 						{
 							SetRuleStatus(_rules.Status);
 						}
+					}
+					if (_active == tab2)
+					{
+						UpdateHostWindowTitle();
 					}
 					if (!tab2.AgentOwned)
 					{
@@ -2155,6 +2460,13 @@ internal sealed class MainForm : Form
 			if (browser2.IsBrowserInitialized && !browser2.IsDisposed)
 			{
 				LoadExtensionsThenNavigate(tab2, initialUrl2);
+			}
+		};
+		browser2.FrameLoadStart += delegate(object? _, FrameLoadStartEventArgs e)
+		{
+			if (e.Frame.IsMain && _appearance.NightMode)
+			{
+				SetEmulatedColorScheme(browser2, dark: true);
 			}
 		};
 		browser2.FrameLoadEnd += delegate(object? _, FrameLoadEndEventArgs e)
@@ -2379,9 +2691,18 @@ internal sealed class MainForm : Form
 		}
 	}
 
+	private static bool IsYouTubeMusicHost(string? host) =>
+		!string.IsNullOrWhiteSpace(host)
+		&& (host.Equals("music.youtube.com", StringComparison.OrdinalIgnoreCase)
+			|| host.EndsWith(".music.youtube.com", StringComparison.OrdinalIgnoreCase));
+
 	private async Task EnsureYoutubePlaybackLeaseAsync(BrowserTab tab, ChromiumWebBrowser browser)
 	{
 		if (_backgroundQaMode && !_youtubeAccountSyncSmoke && !_qaYoutubeLeaseFlowSmoke)
+		{
+			return;
+		}
+		if (Uri.TryCreate(browser.Address, UriKind.Absolute, out Uri? curUri) && IsYouTubeMusicHost(curUri.IdnHost))
 		{
 			return;
 		}
@@ -2406,7 +2727,7 @@ internal sealed class MainForm : Form
 		}
 		try
 		{
-			browser.GetBrowser()?.MainFrame?.ExecuteJavaScriptAsync("document.querySelector('video.html5-main-video,video')?.pause(); document.documentElement.dataset.threefFocusFenseLeaseBlocked='true';", "3f://focusfense-youtube-lease.js");
+			browser.GetBrowser()?.MainFrame?.ExecuteJavaScriptAsync("if (!window.__3fIsVideoExempt?.()) { document.querySelector('video.html5-main-video,video')?.pause(); document.documentElement.dataset.threefFocusFenseLeaseBlocked='true'; } else { document.documentElement.dataset.threefFocusFenseLeaseBlocked='false'; }", "3f://focusfense-youtube-lease.js");
 		}
 		catch (Exception ex2) when (ex2 is InvalidOperationException)
 		{
@@ -2555,13 +2876,17 @@ internal sealed class MainForm : Form
 		}
 	}
 
-	private async Task SyncSharedViewingBudgetsAsync()
+	private async Task SyncSharedViewingBudgetsAsync(bool force = false)
 	{
 		if (!_ownsSharedServices || _backgroundQaMode || base.IsDisposed)
 		{
 			return;
 		}
-		Task<bool> task = _youtubeBudgetSync.TrySyncAsync(_rules.LocalApiPort, DateTimeOffset.UtcNow);
+		BrowserTab? usageTab = _active;
+		ChromiumWebBrowser? usageBrowser = usageTab?.Browser;
+		bool isForegroundUsage = !_privateBrowsing && base.Visible && base.WindowState != FormWindowState.Minimized && base.ContainsFocus && usageTab != null && !usageTab.AgentOwned && !usageTab.FocusFensePolicyControl && usageBrowser != null && !usageBrowser.IsDisposed;
+		_ = _youtubeBudgetSync.RecordForegroundSiteSampleAsync(isForegroundUsage ? usageBrowser?.Address : null, isForegroundUsage, _rules.LocalApiPort, DateTimeOffset.UtcNow);
+		Task<bool> task = _youtubeBudgetSync.TrySyncAsync(_rules.LocalApiPort, DateTimeOffset.UtcNow, default(CancellationToken), force);
 		Task<bool> task2 = _webtoonBudgetSync.TrySyncAsync(_rules.LocalApiPort, DateTimeOffset.UtcNow);
 		try
 		{
@@ -2635,14 +2960,14 @@ internal sealed class MainForm : Form
 				continue;
 			}
 			IFrame frame = browser2.GetBrowser()?.MainFrame;
-			if (frame != null && Uri.TryCreate(frame.Url, UriKind.Absolute, out Uri result) && !(result.Scheme != Uri.UriSchemeHttps) && (result.IdnHost.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) || result.IdnHost.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase)))
+			if (frame != null && Uri.TryCreate(frame.Url, UriKind.Absolute, out Uri result) && !(result.Scheme != Uri.UriSchemeHttps) && !IsYouTubeMusicHost(result.IdnHost) && (result.IdnHost.Equals("youtube.com", StringComparison.OrdinalIgnoreCase) || result.IdnHost.EndsWith(".youtube.com", StringComparison.OrdinalIgnoreCase)))
 			{
 				try
 				{
-					frame.ExecuteJavaScriptAsync("window.__3fRefreshYoutubeBudget?.(); window.__3fSetYoutubeBudget?.(" + YoutubeBudgetPageContract.Serialize(_youtubeBudgetSync.GetSnapshot(DateTimeOffset.UtcNow)with
+					frame.ExecuteJavaScriptAsync("if (!window.__3fIsVideoExempt?.()) { window.__3fRefreshYoutubeBudget?.(); window.__3fSetYoutubeBudget?.(" + YoutubeBudgetPageContract.Serialize(_youtubeBudgetSync.GetSnapshot(DateTimeOffset.UtcNow)with
 					{
 						Exceeded = true
-					}) + "); window.__3fSetYoutubeBudgetVisibility?.(true); document.querySelector('video')?.pause(); document.documentElement.dataset.threefFocusFenseBudgetBlocked='true';", "3f://focusfense-youtube-budget.js");
+					}) + "); window.__3fSetYoutubeBudgetVisibility?.(true); document.querySelector('video')?.pause(); document.documentElement.dataset.threefFocusFenseBudgetBlocked='true'; } else { document.documentElement.dataset.threefFocusFenseBudgetBlocked='false'; document.documentElement.dataset.threefFocusFenseLeaseBlocked='false'; }", "3f://focusfense-youtube-budget.js");
 					num++;
 				}
 				catch
@@ -2674,9 +2999,21 @@ internal sealed class MainForm : Form
 				Exceeded = (_rules.ProtectionEnabled && _youtubeBudgetSync.IsBudgetExceeded(DateTimeOffset.UtcNow))
 			};
 			frame.ExecuteJavaScriptAsync("window.__3fRefreshYoutubeBudget?.(); window.__3fSetYoutubeBudget?.(" + YoutubeBudgetPageContract.Serialize(budgetSnapshot) + "); window.__3fSetYoutubeBudgetVisibility?.(" + (budgetSnapshot.Exceeded ? "true" : "false") + ");", "3f://focusfense-youtube-budget-meter.js");
+			try
+			{
+				string pendingPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FocusFense", "pending_youtube_exemptions.json");
+				if (File.Exists(pendingPath))
+				{
+					string pendingJson = File.ReadAllText(pendingPath);
+					frame.ExecuteJavaScriptAsync("window.__3fUpdatePendingExemptions?.(" + pendingJson + ");", "3f://focusfense-youtube-pending-exemptions.js");
+				}
+			}
+			catch
+			{
+			}
 			if (_rules.ProtectionEnabled && budgetSnapshot.Exceeded)
 			{
-				frame.ExecuteJavaScriptAsync("document.querySelector('video')?.pause(); document.documentElement.dataset.threefFocusFenseBudgetBlocked='true';", "3f://focusfense-youtube-budget-pause.js");
+				frame.ExecuteJavaScriptAsync("if (!window.__3fIsVideoExempt?.()) { document.querySelector('video')?.pause(); document.documentElement.dataset.threefFocusFenseBudgetBlocked='true'; } else { document.documentElement.dataset.threefFocusFenseBudgetBlocked='false'; document.documentElement.dataset.threefFocusFenseLeaseBlocked='false'; }", "3f://focusfense-youtube-budget-pause.js");
 			}
 		}
 		catch
@@ -2689,7 +3026,7 @@ internal sealed class MainForm : Form
 		_ = 2;
 		try
 		{
-			await Task.Delay(250);
+			await Task.Delay(20);
 			if (base.IsDisposed || browser.IsDisposed || !browser.CanExecuteJavascriptInMainFrame || !string.Equals(browser.GetBrowser()?.MainFrame?.Url, expectedUrl, StringComparison.Ordinal))
 			{
 				return;
@@ -2769,7 +3106,7 @@ internal sealed class MainForm : Form
 			}
 			if (!browser2.CanExecuteJavascriptInMainFrame)
 			{
-				if (IsCurrentVisit())
+				if (IsCurrentVisit() && !_rules.IsHistoryHidden(requestedUri.IdnHost, requestedUrl))
 				{
 					_library.RecordVisit(requestedUri.IdnHost, requestedUrl);
 				}
@@ -2780,7 +3117,11 @@ internal sealed class MainForm : Form
 			if (javascriptResponse.Success && IsCurrentVisit())
 			{
 				string text = javascriptResponse.Result?.ToString();
-				_library.RecordVisit(string.IsNullOrWhiteSpace(text) ? requestedUri.IdnHost : text, requestedUrl);
+				string visitTitle = (string.IsNullOrWhiteSpace(text) ? requestedUri.IdnHost : text);
+				if (!_rules.IsHistoryHidden(visitTitle, requestedUrl))
+				{
+					_library.RecordVisit(visitTitle, requestedUrl);
+				}
 			}
 		}
 		catch (OperationCanceledException)
@@ -2792,7 +3133,7 @@ internal sealed class MainForm : Form
 			bool flag3 = !base.IsDisposed && !tab2.Button.IsDisposed && !browser2.IsDisposed && navigationVersion == tab2.NavigationVersion && !string.IsNullOrEmpty(requestedUrl) && string.Equals(browser2.GetBrowser()?.MainFrame?.Url, requestedUrl, StringComparison.Ordinal);
 			if (ex2.Message.Contains("V8Context", StringComparison.OrdinalIgnoreCase) || (!browser2.IsDisposed && !browser2.CanExecuteJavascriptInMainFrame))
 			{
-				if (flag3 && (object)requestedUri != null)
+				if (flag3 && (object)requestedUri != null && !_rules.IsHistoryHidden(requestedUri.IdnHost, requestedUrl))
 				{
 					_library.RecordVisit(requestedUri.IdnHost, requestedUrl);
 				}
@@ -2834,6 +3175,25 @@ internal sealed class MainForm : Form
 		if (!_address.Focused)
 		{
 			_address.Text = GetDisplayAddress(_active?.Browser?.Address);
+		}
+		UpdateHostWindowTitle();
+	}
+
+	private void UpdateHostWindowTitle()
+	{
+		if (base.IsDisposed)
+		{
+			return;
+		}
+		string tabTitle = string.IsNullOrWhiteSpace(_active?.Title) ? "3F" : _active!.Title.Trim();
+		string rawUrl = _active?.Browser?.Address ?? string.Empty;
+		string host = Uri.TryCreate(rawUrl, UriKind.Absolute, out Uri? uri) ? uri.Host : string.Empty;
+		string prefix = string.IsNullOrEmpty(host) ? tabTitle : $"{tabTitle} · {host}";
+		string suffix = (_privateBrowsing ? "3F Browser · Private" : "3F Browser");
+		string next = $"{prefix} - {suffix}";
+		if (!string.Equals(Text, next, StringComparison.Ordinal))
+		{
+			Text = next;
 		}
 	}
 
@@ -5480,7 +5840,7 @@ internal sealed class MainForm : Form
 		}, delegate(string url, bool userGesture, WindowOpenDisposition disposition)
 		{
 			ObserveQaTabIntent("open-url-from-tab", url, userGesture, disposition);
-		}, (Uri uri) => _rules.CreateEarlySearchPolicy(uri, _appearance.EnableSearchResultScanning, _appearance.EnableYoutubeFeedScanning, _appearance.HideYoutubeResultsWhenBudgetExceeded));
+		}, (Uri uri) => _rules.CreateEarlySearchPolicy(uri, _appearance.EnableSearchResultScanning, _appearance.EnableYoutubeFeedScanning, _appearance.HideYoutubeResultsWhenBudgetExceeded), _appSpec);
 		SitePermissionHandler sitePermissionHandler = new SitePermissionHandler(this, _dataRoot, _privateBrowsing);
 		_sitePermissionHandlers[browser] = sitePermissionHandler;
 		browser.PermissionHandler = sitePermissionHandler;
@@ -5490,14 +5850,32 @@ internal sealed class MainForm : Form
 		}, delegate(string url, bool userGesture, WindowOpenDisposition disposition, string targetFrameName)
 		{
 			ObserveQaTabIntent("before-popup", url, userGesture, disposition, targetFrameName);
-		}, OnCefBrowserBeforeClose);
+		}, OnCefBrowserBeforeClose, _appSpec, ReportBlocked);
 		LinkContextMenuHandler linkContextMenuHandler = new LinkContextMenuHandler(delegate(string url, LinkOpenMode mode)
 		{
 			RouteContextMenuLink(browser, url, mode);
 		}, _qaLinkContextMenuSmoke ? ((Action<string, string, string>)delegate(string url, string tabLabel, string windowLabel)
 		{
 			_qaContextMenuObserved?.TrySetResult((url, tabLabel, windowLabel));
-		}) : null, _qaLinkContextMenuSmoke);
+		}) : null, _qaLinkContextMenuSmoke, delegate(string? pageOrLinkUrl, string? selectedText)
+		{
+			if (!base.IsDisposed && base.IsHandleCreated)
+			{
+				try
+				{
+					BeginInvoke(delegate
+					{
+						if (!base.IsDisposed)
+						{
+							ShowWildcardBlockDialog(pageOrLinkUrl, selectedText);
+						}
+					});
+				}
+				catch (InvalidOperationException)
+				{
+				}
+			}
+		}, _appSpec != null);
 		browser.MenuHandler = linkContextMenuHandler;
 		if (_qaLinkContextMenuSmoke)
 		{
@@ -5516,7 +5894,31 @@ internal sealed class MainForm : Form
 			}
 		};
 		browser.DownloadHandler = browserDownloadHandler;
+		browser.DialogHandler = new AgentUploadDialogHandler(() => _browserTabs.FirstOrDefault((BrowserTab t) => t.Browser == browser));
 		return browser;
+	}
+
+	private sealed class AgentUploadDialogHandler : IDialogHandler
+	{
+		private readonly Func<BrowserTab?> _resolveTab;
+
+		public AgentUploadDialogHandler(Func<BrowserTab?> resolveTab)
+		{
+			_resolveTab = resolveTab;
+		}
+
+		public bool OnFileDialog(IWebBrowser chromiumWebBrowser, IBrowser browser, CefFileDialogMode mode, string title, string defaultFilePath, IReadOnlyCollection<string> acceptFilters, IReadOnlyCollection<string> acceptExtensions, IReadOnlyCollection<string> acceptDescriptions, IFileDialogCallback callback)
+		{
+			BrowserTab? tab = _resolveTab();
+			string? pending = tab?.PendingAgentUploadFile;
+			if (tab != null && !string.IsNullOrWhiteSpace(pending) && File.Exists(pending))
+			{
+				tab.PendingAgentUploadFile = null;
+				callback.Continue(new List<string> { pending });
+				return true;
+			}
+			return false;
+		}
 	}
 
 	private void ObserveQaTabIntent(string source, string targetUrl, bool userGesture, WindowOpenDisposition disposition, string? targetFrameName = null)
@@ -5912,6 +6314,10 @@ internal sealed class MainForm : Form
 		foreach (string tab in snapshot.Tabs)
 		{
 			AddTab(tab, activate: false);
+			if (_browserTabs.Count > 0)
+			{
+				_browserTabs[_browserTabs.Count - 1].RestoredAutoplayBlocked = true;
+			}
 		}
 		if (!string.IsNullOrWhiteSpace(initialUrl))
 		{
@@ -6140,6 +6546,14 @@ internal sealed class MainForm : Form
 		{
 			await ShowFocusFenseUsageAsync();
 		});
+		obj.Items.Add("와일드카드 차단하기…", null, delegate
+		{
+			ShowWildcardBlockDialog();
+		});
+		obj.Items.Add("3F 앱으로 설치 (전용 창)…", null, delegate
+		{
+			InstallCurrentPageAsWebApp();
+		});
 		obj.Items.Add("Bookmarks", null, delegate
 		{
 			ShowBookmarks();
@@ -6322,8 +6736,66 @@ internal sealed class MainForm : Form
 
 	private void ShowHistory()
 	{
-		using BrowserLibraryDialog browserLibraryDialog = new BrowserLibraryDialog(_library, history: true, _active?.Title, _active?.Browser?.Address, Navigate);
+		using BrowserLibraryDialog browserLibraryDialog = new BrowserLibraryDialog(_library, history: true, _active?.Title, _active?.Browser?.Address, Navigate, (HistoryEntry entry) => !_rules.IsHistoryHidden(entry.Title, entry.Url));
 		browserLibraryDialog.ShowDialog(this);
+	}
+
+	private void ShowWildcardBlockDialog(string? overrideUrl = null, string? initialPattern = null)
+	{
+		string? currentUrl = (!string.IsNullOrWhiteSpace(overrideUrl) && IsHttpPage(overrideUrl))
+			? overrideUrl
+			: _active?.Browser?.Address;
+		using WildcardBlockDialog dialog = new WildcardBlockDialog(currentUrl, initialPattern, _rules.WildcardRules);
+		if (dialog.ShowDialog(this) != DialogResult.OK || dialog.CreatedRule is not WildcardBlockRule rule)
+		{
+			return;
+		}
+		if (dialog.ReplacedRule is WildcardBlockRule replacedRule)
+		{
+			SetRuleStatus($"FF 수정 예약됨: {replacedRule.Pattern} → {rule.Pattern} (3시간 뒤, FF 잠금 중이면 해제 후 적용)");
+			return;
+		}
+		_rules.AddLocalWildcardRule(rule);
+		if (rule.MatchUrl)
+		{
+			BlockOpenTabsMatchingWildcardRule(rule);
+		}
+		_ = RefreshOpenPageFiltersAsync();
+		_ = _rules.RefreshNowAsync();
+		SetRuleStatus($"개인 계정에 와일드카드 차단 적용됨: {rule.Pattern} ({rule.ScopeLabel})");
+	}
+
+	private void BlockOpenTabsMatchingWildcardRule(WildcardBlockRule rule)
+	{
+		string blockedHtml = BuildWildcardBlockedHtml(rule);
+		string dataUrl = "data:text/html;charset=utf-8," + Uri.EscapeDataString(blockedHtml);
+		foreach (BrowserTab tab in _browserTabs.ToArray())
+		{
+			ChromiumWebBrowser? browser = tab.Browser;
+			if (browser == null || browser.IsDisposed || !browser.IsBrowserInitialized)
+			{
+				continue;
+			}
+			string? url = browser.Address;
+			if (IsHttpPage(url) && rule.MatchesUrl(url))
+			{
+				tab.PendingNavigation = null;
+				tab.LastSafeUrl = null;
+				tab.Title = "FocusFense 차단됨";
+				RefreshTabLabel(tab);
+				browser.LoadUrl(dataUrl);
+			}
+		}
+	}
+
+	private static string BuildWildcardBlockedHtml(WildcardBlockRule rule)
+	{
+		string encodedPattern = System.Net.WebUtility.HtmlEncode(rule.Pattern);
+		return "<!doctype html><html><head><meta charset='utf-8'><title>FocusFense 차단됨</title>"
+			+ "<style>html,body{margin:0;height:100%;background:#181512;color:#f5efe6;font-family:'Segoe UI',sans-serif;display:flex;align-items:center;justify-content:center}"
+			+ ".card{max-width:460px;padding:28px 32px;border-radius:14px;background:#241e19;border:1px solid #d4884e;box-shadow:0 12px 32px rgba(0,0,0,.45)}"
+			+ "h1{margin:0 0 10px;font-size:20px;color:#d4884e}p{margin:0;line-height:1.6;color:#bfaea0;font-size:14px}</style></head>"
+			+ $"<body><div class='card'><h1>FocusFense 와일드카드 차단됨</h1><p>개인 계정에 등록된 와일드카드 규칙(<strong>{encodedPattern}</strong>)에 의해 이 페이지가 차단되었습니다.</p></div></body></html>";
 	}
 
 	private void ShowBookmarks()
@@ -6377,6 +6849,8 @@ internal sealed class MainForm : Form
 		_appearance = result;
 		AppearanceSettingsStore.Save(_dataRoot, result);
 		_theme.SaveAppearance(_dataRoot, result);
+		ApplyTheme();
+		ApplyNightModeToAllBrowsers();
 		if (num)
 		{
 			foreach (BrowserTab item in _browserTabs.Where((BrowserTab tab) => tab.Browser?.IsBrowserInitialized ?? false))
@@ -6441,11 +6915,938 @@ internal sealed class MainForm : Form
 		}
 	}
 
+	private void InitializeAiAsidePanel()
+	{
+		_aiAsideSplitter.Dock = DockStyle.Right;
+		_aiAsideSplitter.Width = 4;
+		_aiAsideSplitter.BackColor = BrowserDesignTokens.Current.Border;
+		_aiAsideSplitter.Visible = false;
+
+		_aiAsidePanel.Dock = DockStyle.Right;
+		_aiAsidePanel.Width = 430;
+		_aiAsidePanel.BackColor = BrowserDesignTokens.Current.Canvas;
+		_aiAsidePanel.Visible = false;
+
+		Panel header = new Panel
+		{
+			Dock = DockStyle.Top,
+			Height = 64,
+			Padding = new Padding(10, 6, 8, 6),
+			BackColor = BrowserDesignTokens.Current.Surface
+		};
+		Panel topRow = new Panel
+		{
+			Dock = DockStyle.Top,
+			Height = 28
+		};
+		Label titleLabel = new Label
+		{
+			Text = "AI 비서",
+			Dock = DockStyle.Left,
+			Width = 54,
+			Font = new Font(BrowserDesignTokens.Current.FontFamily, 10f, FontStyle.Bold),
+			ForeColor = BrowserDesignTokens.Current.Text,
+			TextAlign = ContentAlignment.MiddleLeft
+		};
+		_selectedAiProvider = LoadSavedAiProvider();
+		_aiProviderCombo = new ComboBox
+		{
+			Dock = DockStyle.Fill,
+			DropDownStyle = ComboBoxStyle.DropDownList,
+			Font = new Font(BrowserDesignTokens.Current.FontFamily, 8.5f),
+			FlatStyle = FlatStyle.Flat
+		};
+		_aiProviderCombo.Items.AddRange(new object[]
+		{
+			"Only Chat (자동)",
+			"AI Router (내 계정)",
+			"ChatGPT",
+			"Gemini",
+			"Claude"
+		});
+		_aiProviderCombo.SelectedIndex = _selectedAiProvider switch
+		{
+			"airouter" => 1,
+			"chatgpt" => 2,
+			"gemini" => 3,
+			"claude" => 4,
+			_ => 0
+		};
+		_aiProviderCombo.SelectedIndexChanged += delegate
+		{
+			_selectedAiProvider = _aiProviderCombo.SelectedIndex switch
+			{
+				1 => "airouter",
+				2 => "chatgpt",
+				3 => "gemini",
+				4 => "claude",
+				_ => "onlychat"
+			};
+			SaveAiProvider(_selectedAiProvider);
+			if (_aiAsidePanel.Visible)
+			{
+				_ = EnsureAiAsideBrowserLoadedAsync(forceReload: true);
+			}
+		};
+		FlowLayoutPanel actions = new FlowLayoutPanel
+		{
+			Dock = DockStyle.Right,
+			Width = 104,
+			FlowDirection = FlowDirection.RightToLeft,
+			WrapContents = false
+		};
+		Button closeBtn = IconButton("✕", "AI 패널 닫기");
+		closeBtn.Width = 28;
+		closeBtn.Height = 26;
+		closeBtn.Click += delegate
+		{
+			_aiAsidePanel.Visible = false;
+			_aiAsideSplitter.Visible = false;
+			SaveAiAsideState();
+		};
+		Button popoutBtn = IconButton("↗", "Only Chat 별도 창 열기");
+		popoutBtn.Width = 28;
+		popoutBtn.Height = 26;
+		popoutBtn.Click += delegate
+		{
+			if (!OnlyChatLauncher.TryLaunch(out string error))
+			{
+				MessageBox.Show(this, error, "Only Chat", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+			}
+		};
+		Button reloadBtn = IconButton("↻", "Only Chat 새로고침");
+		reloadBtn.Width = 28;
+		reloadBtn.Height = 26;
+		reloadBtn.Click += delegate
+		{
+			_ = EnsureAiAsideBrowserLoadedAsync(forceReload: true);
+		};
+		actions.Controls.Add(closeBtn);
+		actions.Controls.Add(popoutBtn);
+		actions.Controls.Add(reloadBtn);
+		topRow.Controls.Add(_aiProviderCombo);
+		topRow.Controls.Add(titleLabel);
+		topRow.Controls.Add(actions);
+
+		Panel modeRow = new Panel
+		{
+			Dock = DockStyle.Bottom,
+			Height = 24
+		};
+		_aiIsolateCheckBox = new CheckBox
+		{
+			Text = "독립 AI 탭 (내 탭 방해 금지)",
+			Checked = _aiIsolateToAgentTabOnly,
+			AutoSize = true,
+			Dock = DockStyle.Left,
+			Font = new Font(BrowserDesignTokens.Current.FontFamily, 8.5f),
+			ForeColor = BrowserDesignTokens.Current.Text
+		};
+		_aiIsolateCheckBox.CheckedChanged += delegate
+		{
+			_aiIsolateToAgentTabOnly = _aiIsolateCheckBox.Checked;
+			UpdateAiAsideStatusLabel();
+		};
+		_aiAsideStatusLabel = new Label
+		{
+			Dock = DockStyle.Fill,
+			TextAlign = ContentAlignment.MiddleRight,
+			Font = new Font(BrowserDesignTokens.Current.FontFamily, 8f),
+			ForeColor = BrowserDesignTokens.Current.Muted
+		};
+		UpdateAiAsideStatusLabel();
+		modeRow.Controls.Add(_aiAsideStatusLabel);
+		modeRow.Controls.Add(_aiIsolateCheckBox);
+
+		header.Controls.Add(topRow);
+		header.Controls.Add(modeRow);
+		_aiAsidePanel.Controls.Add(header);
+	}
+
+	private void UpdateAiAsideStatusLabel()
+	{
+		if (_aiAsideStatusLabel == null)
+		{
+			return;
+		}
+		_aiAsideStatusLabel.Text = _aiIsolateToAgentTabOnly
+			? "AI 전용 탭만 제어"
+			: "현재 탭 공유 허용";
+	}
+
+	private static string ResolveOnlyChatEndpointUrl()
+	{
+		try
+		{
+			string endpointPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OnlyChat", "endpoint.json");
+			if (File.Exists(endpointPath))
+			{
+				using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(endpointPath));
+				if (doc.RootElement.TryGetProperty("url", out JsonElement urlEl) && urlEl.ValueKind == JsonValueKind.String)
+				{
+					string? u = urlEl.GetString();
+					if (!string.IsNullOrWhiteSpace(u) && Uri.TryCreate(u, UriKind.Absolute, out _))
+					{
+						return u;
+					}
+				}
+			}
+		}
+		catch
+		{
+		}
+		return "http://127.0.0.1:50471";
+	}
+
+	private async Task<bool> IsOnlyChatReachableAsync(string url)
+	{
+		try
+		{
+			using HttpClient client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(900) };
+			using HttpResponseMessage res = await client.GetAsync(url.TrimEnd('/') + "/").ConfigureAwait(false);
+			return res.IsSuccessStatusCode;
+		}
+		catch
+		{
+			return false;
+		}
+	}
+
+	private string LoadSavedAiProvider()
+	{
+		try
+		{
+			string statePath = Path.Combine(_dataRoot, "Integrations", "ai-aside-state.json");
+			if (File.Exists(statePath))
+			{
+				using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(statePath));
+				JsonElement root = doc.RootElement;
+				if (root.TryGetProperty("isOpen", out JsonElement openEl) && openEl.ValueKind == JsonValueKind.True)
+				{
+					_savedAiAsideOpen = true;
+				}
+				if (root.TryGetProperty("lastSessionId", out JsonElement sidEl) && sidEl.ValueKind == JsonValueKind.String)
+				{
+					_lastAiOnlyChatSessionId = sidEl.GetString();
+				}
+				if (root.TryGetProperty("lastExternalUrl", out JsonElement urlEl) && urlEl.ValueKind == JsonValueKind.String)
+				{
+					_lastAiExternalUrl = urlEl.GetString();
+				}
+				if (root.TryGetProperty("provider", out JsonElement provEl) && provEl.ValueKind == JsonValueKind.String)
+				{
+					return provEl.GetString() ?? "onlychat";
+				}
+			}
+			string p = Path.Combine(_dataRoot, "Integrations", "ai-aside-provider.json");
+			if (File.Exists(p))
+			{
+				using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(p));
+				if (doc.RootElement.TryGetProperty("provider", out JsonElement el) && el.ValueKind == JsonValueKind.String)
+				{
+					return el.GetString() ?? "onlychat";
+				}
+			}
+		}
+		catch
+		{
+		}
+		return "onlychat";
+	}
+
+	private void SaveAiAsideState()
+	{
+		try
+		{
+			string dir = Path.Combine(_dataRoot, "Integrations");
+			Directory.CreateDirectory(dir);
+			var state = new
+			{
+				provider = _selectedAiProvider,
+				isOpen = _aiAsidePanel.Visible,
+				lastSessionId = _lastAiOnlyChatSessionId,
+				lastExternalUrl = _lastAiExternalUrl
+			};
+			File.WriteAllText(Path.Combine(dir, "ai-aside-state.json"), JsonSerializer.Serialize(state));
+		}
+		catch
+		{
+		}
+	}
+
+	private void SaveAiProvider(string provider)
+	{
+		try
+		{
+			string dir = Path.Combine(_dataRoot, "Integrations");
+			Directory.CreateDirectory(dir);
+			File.WriteAllText(Path.Combine(dir, "ai-aside-provider.json"), JsonSerializer.Serialize(new { provider }));
+			SaveAiAsideState();
+		}
+		catch
+		{
+		}
+	}
+
+	private static async Task<string?> ResolveAiRouterEndpointUrlAsync(string onlyChatUrl)
+	{
+		try
+		{
+			using HttpClient client = new HttpClient { Timeout = TimeSpan.FromMilliseconds(900) };
+			string body = await client.GetStringAsync(onlyChatUrl.TrimEnd('/') + "/api/ai-router/info").ConfigureAwait(false);
+			using JsonDocument doc = JsonDocument.Parse(body);
+			if (doc.RootElement.TryGetProperty("ok", out JsonElement ok) && ok.ValueKind == JsonValueKind.True &&
+				doc.RootElement.TryGetProperty("endpoint", out JsonElement ep) && ep.ValueKind == JsonValueKind.String)
+			{
+				string? u = ep.GetString();
+				if (!string.IsNullOrWhiteSpace(u)) return u;
+			}
+		}
+		catch
+		{
+		}
+		try
+		{
+			string routerEp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AI Account Router", "endpoint.json");
+			if (File.Exists(routerEp))
+			{
+				using JsonDocument doc = JsonDocument.Parse(File.ReadAllText(routerEp));
+				if (doc.RootElement.TryGetProperty("url", out JsonElement urlEl) && urlEl.ValueKind == JsonValueKind.String)
+				{
+					string? u = urlEl.GetString();
+					if (!string.IsNullOrWhiteSpace(u)) return u;
+				}
+			}
+		}
+		catch
+		{
+		}
+		return null;
+	}
+
+	private static string BuildSteamAiLoginHubDataUrl()
+	{
+		string html = @"<!doctype html><html lang='ko'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>
+<style>
+body{margin:0;padding:20px 16px;font:13.5px/1.5 system-ui,-apple-system,sans-serif;background:#f8fafc;color:#1e293b}
+h2{margin:0 0 6px;font-size:17px} p{margin:0 0 16px;color:#475569;font-size:12.5px}
+.grid{display:flex;flex-direction:column;gap:10px}
+a{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-radius:12px;background:#fff;border:1px solid #cbd5e1;color:#0f172a;text-decoration:none;font-weight:600;box-shadow:0 1px 3px rgba(15,23,42,.05)}
+a:hover{border-color:#6366f1;background:#eef2ff}
+.sub{font-size:11.5px;font-weight:400;color:#64748b}
+</style></head><body>
+<h2>3F AI 어시스턴트 로그인</h2>
+<p>본인의 AI 계정 또는 AI Router에 로그인하면 3F 브라우저에서 바로 AI 기능을 사용할 수 있습니다.</p>
+<div class='grid'>
+  <a href='https://chatgpt.com'><span>ChatGPT 로그인 <div class='sub'>OpenAI 계정으로 바로 사용</div></span><span>→</span></a>
+  <a href='https://gemini.google.com'><span>Google Gemini 로그인 <div class='sub'>Google 계정으로 바로 사용</div></span><span>→</span></a>
+  <a href='https://claude.ai'><span>Claude 로그인 <div class='sub'>Anthropic 계정으로 바로 사용</div></span><span>→</span></a>
+</div></body></html>";
+		return "data:text/html;charset=utf-8," + Uri.EscapeDataString(html);
+	}
+
+	private async Task EnsureAiAsideBrowserLoadedAsync(bool forceReload = false)
+	{
+		string url;
+		if (_selectedAiProvider == "chatgpt")
+		{
+			url = (_lastAiExternalUrl != null && _lastAiExternalUrl.StartsWith("https://chatgpt.com", StringComparison.OrdinalIgnoreCase))
+				? _lastAiExternalUrl
+				: "https://chatgpt.com";
+		}
+		else if (_selectedAiProvider == "gemini")
+		{
+			url = (_lastAiExternalUrl != null && _lastAiExternalUrl.StartsWith("https://gemini.google.com", StringComparison.OrdinalIgnoreCase))
+				? _lastAiExternalUrl
+				: "https://gemini.google.com";
+		}
+		else if (_selectedAiProvider == "claude")
+		{
+			url = (_lastAiExternalUrl != null && _lastAiExternalUrl.StartsWith("https://claude.ai", StringComparison.OrdinalIgnoreCase))
+				? _lastAiExternalUrl
+				: "https://claude.ai";
+		}
+		else if (_selectedAiProvider == "airouter")
+		{
+			string? routerUrl = await ResolveAiRouterEndpointUrlAsync(ResolveOnlyChatEndpointUrl()).ConfigureAwait(true);
+			url = !string.IsNullOrWhiteSpace(routerUrl) ? routerUrl : BuildSteamAiLoginHubDataUrl();
+		}
+		else
+		{
+			url = ResolveOnlyChatEndpointUrl();
+			if (!await IsOnlyChatReachableAsync(url).ConfigureAwait(true))
+			{
+				bool launched = false;
+				if (OnlyChatLauncher.TryLaunch(out _))
+				{
+					for (int i = 0; i < 16; i++)
+					{
+						await Task.Delay(350).ConfigureAwait(true);
+						url = ResolveOnlyChatEndpointUrl();
+						if (await IsOnlyChatReachableAsync(url).ConfigureAwait(true))
+						{
+							launched = true;
+							break;
+						}
+					}
+				}
+				if (!launched)
+				{
+					url = BuildSteamAiLoginHubDataUrl();
+				}
+			}
+		}
+		if (base.IsDisposed || _aiAsidePanel.IsDisposed)
+		{
+			return;
+		}
+		if (_aiAsideBrowser == null || _aiAsideBrowser.IsDisposed)
+		{
+			_aiAsideBrowser = new ChromiumWebBrowser(url)
+			{
+				Dock = DockStyle.Fill
+			};
+			_aiAsideBrowser.DragHandler = new AiAsideDragHandler(delegate(IReadOnlyList<string> paths)
+			{
+				_pendingAsideDragPaths = paths.ToList();
+			});
+			_aiAsideBrowser.AddressChanged += delegate(object? _, AddressChangedEventArgs e)
+			{
+				if (!string.IsNullOrWhiteSpace(e.Address) && e.Address.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+				{
+					_lastAiExternalUrl = e.Address;
+					SaveAiAsideState();
+				}
+			};
+			_aiAsideBrowser.JavascriptMessageReceived += delegate(object? _, JavascriptMessageReceivedEventArgs e)
+			{
+				if (e.Message is string msg)
+				{
+					if (msg.Contains("3f-aside-file-drop", StringComparison.Ordinal))
+					{
+						List<string> dropped = _pendingAsideDragPaths.ToList();
+						_pendingAsideDragPaths.Clear();
+						if (dropped.Count > 0 && !base.IsDisposed)
+						{
+							BeginInvoke(delegate
+							{
+								HandleAiAsideFileDropPaths(dropped);
+							});
+						}
+					}
+					else if (msg.Contains("3f-aside-session", StringComparison.Ordinal))
+					{
+						try
+						{
+							using JsonDocument doc = JsonDocument.Parse(msg);
+							if (doc.RootElement.TryGetProperty("sessionId", out JsonElement sidEl))
+							{
+								string? sid = sidEl.ValueKind == JsonValueKind.String ? sidEl.GetString() : null;
+								if (!string.Equals(_lastAiOnlyChatSessionId, sid, StringComparison.Ordinal))
+								{
+									_lastAiOnlyChatSessionId = sid;
+									SaveAiAsideState();
+								}
+							}
+						}
+						catch
+						{
+						}
+					}
+				}
+			};
+			_aiAsideBrowser.FrameLoadEnd += delegate(object? _, FrameLoadEndEventArgs e)
+			{
+				if (e.Frame.IsMain)
+				{
+					ApplyAiAsideCompactLayout();
+				}
+			};
+			_aiAsidePanel.Controls.Add(_aiAsideBrowser);
+			_aiAsideBrowser.BringToFront();
+		}
+		else if (forceReload || !string.Equals(_aiAsideBrowser.Address, url, StringComparison.OrdinalIgnoreCase))
+		{
+			_aiAsideBrowser.Load(url);
+		}
+		_aiAsideBrowser.Focus();
+	}
+
+	private void ApplyAiAsideCompactLayout()
+	{
+		if (_aiAsideBrowser == null || !_aiAsideBrowser.IsBrowserInitialized || _aiAsideBrowser.IsDisposed)
+		{
+			return;
+		}
+		string currentAddr = _aiAsideBrowser.Address ?? string.Empty;
+		if (!currentAddr.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase) &&
+			!currentAddr.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase))
+		{
+			return;
+		}
+		string script = @"(() => {
+  if (!document.getElementById('threef-aside-style')) {
+    const style = document.createElement('style');
+    style.id = 'threef-aside-style';
+    style.textContent = `
+      html, body { overflow: hidden !important; height: 100% !important; margin: 0 !important; }
+      .mac-titlebar, .activity-rail, .sidebar-footer-drop { display: none !important; }
+      .app-layout {
+        display: flex !important;
+        flex-direction: column !important;
+        height: 100vh !important;
+        width: 100vw !important;
+        padding-top: 38px !important;
+        box-sizing: border-box !important;
+      }
+      #sidebar {
+        display: none !important;
+        position: fixed !important;
+        top: 38px !important;
+        left: 0 !important;
+        bottom: 0 !important;
+        width: 270px !important;
+        max-width: 85vw !important;
+        z-index: 9500 !important;
+        box-shadow: 6px 0 24px rgba(15, 23, 42, 0.22) !important;
+        background: #ffffff !important;
+      }
+      body.threef-drawer-open #sidebar {
+        display: flex !important;
+        flex-direction: column !important;
+      }
+      main.chat-stage {
+        display: flex !important;
+        flex-direction: column !important;
+        flex: 1 1 auto !important;
+        width: 100% !important;
+        min-width: 0 !important;
+        height: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        overflow: hidden !important;
+      }
+      #timeline {
+        flex: 1 1 auto !important;
+        overflow-y: auto !important;
+        padding: 12px 12px 8px !important;
+        width: 100% !important;
+        box-sizing: border-box !important;
+      }
+      .empty-state {
+        padding: 18px 12px !important;
+        margin: 0 auto !important;
+      }
+      .empty-state .quick-prompts, .empty-state .brand-hero-desc {
+        display: none !important;
+      }
+      footer.composer-floating-wrapper {
+        position: static !important;
+        inset: auto !important;
+        transform: none !important;
+        width: 100% !important;
+        max-width: none !important;
+        flex-shrink: 0 !important;
+        padding: 8px 10px 10px !important;
+        margin: 0 !important;
+        background: #f8fafc !important;
+        border-top: 1px solid #e2e8f0 !important;
+        box-sizing: border-box !important;
+      }
+      .composer-card {
+        width: 100% !important;
+        max-width: none !important;
+        margin: 0 !important;
+        padding: 10px 12px !important;
+        border-radius: 12px !important;
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06) !important;
+        box-sizing: border-box !important;
+      }
+      #composerInput {
+        width: 100% !important;
+        min-height: 54px !important;
+        max-height: 160px !important;
+        font-size: 13.5px !important;
+        line-height: 1.45 !important;
+      }
+      .composer-bottom-bar {
+        display: flex !important;
+        flex-wrap: wrap !important;
+        align-items: center !important;
+        justify-content: space-between !important;
+        gap: 6px !important;
+        margin-top: 6px !important;
+      }
+      #btnQA, #btnScheduleChat, #btnAdminManager, #adminManagerStatus,
+      #managerGoalOrgan, #chatOutbox, #chatSchedules {
+        display: none !important;
+      }
+      #threef-aside-bar {
+        position: fixed !important;
+        top: 0 !important;
+        left: 0 !important;
+        right: 0 !important;
+        height: 38px !important;
+        z-index: 9600 !important;
+        display: flex !important;
+        align-items: center !important;
+        gap: 8px !important;
+        padding: 0 10px !important;
+        background: #ffffff !important;
+        border-bottom: 1px solid #e2e8f0 !important;
+        font: 12px/1.2 system-ui, -apple-system, sans-serif !important;
+        box-sizing: border-box !important;
+      }
+      .threef-bar-btn {
+        border: 1px solid #cbd5e1;
+        background: #f8fafc;
+        color: #1e293b;
+        border-radius: 7px;
+        padding: 5px 9px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      .threef-bar-btn:hover { background: #eef2ff; border-color: #818cf8; }
+      .threef-bar-title {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: #475569;
+        font-weight: 500;
+      }
+      #threef-sending-badge {
+        display: none;
+        padding: 3px 8px;
+        border-radius: 999px;
+        background: #eef2ff;
+        color: #4f46e5;
+        font-size: 11px;
+        font-weight: 700;
+        white-space: nowrap;
+      }
+      #threef-sending-badge.active { display: inline-block; }
+      .threef-optimistic-msg { opacity: 0.72; }
+    `;
+    document.head.appendChild(style);
+  }
+  if (!document.getElementById('threef-aside-bar')) {
+    const bar = document.createElement('div');
+    bar.id = 'threef-aside-bar';
+    const menuBtn = document.createElement('button');
+    menuBtn.type = 'button';
+    menuBtn.className = 'threef-bar-btn';
+    menuBtn.textContent = '☰ 대화목록';
+    menuBtn.onclick = () => document.body.classList.toggle('threef-drawer-open');
+    const newBtn = document.createElement('button');
+    newBtn.type = 'button';
+    newBtn.className = 'threef-bar-btn';
+    newBtn.textContent = '+ 새 채팅';
+    newBtn.onclick = () => {
+      document.body.classList.remove('threef-drawer-open');
+      document.getElementById('btnNewChat')?.click();
+      setTimeout(() => document.getElementById('composerInput')?.focus(), 80);
+    };
+    const titleSpan = document.createElement('span');
+    titleSpan.className = 'threef-bar-title';
+    titleSpan.textContent = document.getElementById('titlebarThreadTitle')?.textContent || 'Only Chat';
+    const sendingBadge = document.createElement('span');
+    sendingBadge.id = 'threef-sending-badge';
+    sendingBadge.textContent = '전송 중...';
+    bar.append(menuBtn, newBtn, titleSpan, sendingBadge);
+    document.body.appendChild(bar);
+    document.getElementById('sidebar')?.addEventListener('click', (e) => {
+      if (e.target.closest('.session-item, .btn-new-chat-codex')) {
+        setTimeout(() => {
+          document.body.classList.remove('threef-drawer-open');
+          titleSpan.textContent = document.getElementById('titlebarThreadTitle')?.textContent || 'Only Chat';
+        }, 60);
+      }
+    });
+  }
+  const ci = document.getElementById('composerInput');
+  if (ci) {
+    ci.placeholder = '여기에 요청 입력 · 파일 드래그&드롭 / Ctrl+V 가능...';
+  }
+  if (!window.__3fAsideSessionSyncHooked) {
+    window.__3fAsideSessionSyncHooked = true;
+    const savedSid = " + JsonSerializer.Serialize(_lastAiOnlyChatSessionId ?? string.Empty) + @";
+    let restored = false;
+    let lastReportedSid = null;
+    const tryRestore = () => {
+      if (restored || !savedSid) return;
+      const cur = window.onlyChatNavigationHost?.state?.currentSessionId || '';
+      if (cur === savedSid) { restored = true; return; }
+      const item = document.querySelector('[data-session-id=""' + savedSid + '""]');
+      if (item) {
+        restored = true;
+        item.click();
+      }
+    };
+    let attempts = 0;
+    const restoreTimer = setInterval(() => {
+      attempts++;
+      tryRestore();
+      if (restored || attempts > 20) clearInterval(restoreTimer);
+    }, 250);
+    setInterval(() => {
+      const cur = window.onlyChatNavigationHost?.state?.currentSessionId || null;
+      if (cur !== lastReportedSid) {
+        lastReportedSid = cur;
+        try { CefSharp.PostMessage(JSON.stringify({ type: '3f-aside-session', sessionId: cur })); } catch {}
+      }
+    }, 800);
+  }
+  if (!window.__3fAsideSendFeedbackHooked) {
+    window.__3fAsideSendFeedbackHooked = true;
+    const tl = document.getElementById('timeline');
+    const clearOptimistic = () => {
+      document.querySelectorAll('.threef-optimistic-msg').forEach(el => el.remove());
+      document.getElementById('threef-sending-badge')?.classList.remove('active');
+      const sb = document.getElementById('btnSend');
+      if (sb) sb.style.opacity = '';
+    };
+    if (tl) {
+      new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (const node of m.addedNodes) {
+            if (node instanceof Element && node.classList.contains('message-row') && !node.classList.contains('threef-optimistic-msg')) {
+              clearOptimistic();
+              return;
+            }
+          }
+        }
+      }).observe(tl, { childList: true });
+    }
+    const triggerInstantFeedback = () => {
+      const box = document.getElementById('composerInput');
+      const text = (box?.value || '').trim();
+      const hasAtt = !document.getElementById('composerAttachments')?.hidden || !document.getElementById('composerImageAttachments')?.hidden;
+      if (!text && !hasAtt) return;
+      document.getElementById('threef-sending-badge')?.classList.add('active');
+      const sb = document.getElementById('btnSend');
+      if (sb) sb.style.opacity = '0.6';
+      const timelineEl = document.getElementById('timeline');
+      if (timelineEl && !document.querySelector('.threef-optimistic-msg')) {
+        const empty = document.getElementById('emptyState');
+        if (empty) empty.style.display = 'none';
+        const row = document.createElement('div');
+        row.className = 'message-row user threef-optimistic-msg';
+        const bubble = document.createElement('div');
+        bubble.className = 'bubble';
+        const body = document.createElement('div');
+        body.className = 'markdown-body';
+        body.textContent = text || '첨부 전송 중...';
+        bubble.appendChild(body);
+        row.appendChild(bubble);
+        timelineEl.appendChild(row);
+        timelineEl.scrollTop = timelineEl.scrollHeight;
+      }
+      setTimeout(clearOptimistic, 15000);
+    };
+    document.getElementById('composerInput')?.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.repeat) return;
+      if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
+        triggerInstantFeedback();
+      }
+    }, true);
+    document.getElementById('btnSend')?.addEventListener('click', () => {
+      triggerInstantFeedback();
+    }, true);
+  }
+  if (!window.__3fAsideDropHooked) {
+    window.__3fAsideDropHooked = true;
+    const setHighlight = (on) => {
+      const card = document.querySelector('.composer-card');
+      if (card) card.style.outline = on ? '2px dashed #6366f1' : '';
+    };
+    window.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      setHighlight(true);
+    }, true);
+    window.addEventListener('dragleave', (e) => {
+      if (e.relatedTarget === null) setHighlight(false);
+    }, true);
+    window.addEventListener('drop', (e) => {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setHighlight(false);
+      try { CefSharp.PostMessage(JSON.stringify({ type: '3f-aside-file-drop' })); } catch {}
+    }, true);
+  }
+})();";
+		_aiAsideBrowser.ExecuteScriptAsync(script);
+	}
+
+	private sealed class AiAsideDragHandler : IDragHandler
+	{
+		private readonly Action<IReadOnlyList<string>> _onFilesDragged;
+
+		public AiAsideDragHandler(Action<IReadOnlyList<string>> onFilesDragged)
+		{
+			_onFilesDragged = onFilesDragged;
+		}
+
+		public bool OnDragEnter(IWebBrowser chromiumWebBrowser, IBrowser browser, IDragData dragData, CefSharp.Enums.DragOperationsMask mask)
+		{
+			if (dragData.IsFile && dragData.FileNames != null && dragData.FileNames.Count > 0)
+			{
+				List<string> valid = dragData.FileNames.Where((string f) => !string.IsNullOrWhiteSpace(f) && File.Exists(f)).ToList();
+				if (valid.Count > 0)
+				{
+					_onFilesDragged(valid);
+				}
+			}
+			return false;
+		}
+
+		public void OnDraggableRegionsChanged(IWebBrowser chromiumWebBrowser, IBrowser browser, IFrame frame, IList<DraggableRegion> regions)
+		{
+		}
+	}
+
+	private void HandleAiAsideFileDropPaste(System.Collections.Specialized.StringCollection files)
+	{
+		HandleAiAsideFileDropPaths(files.Cast<string?>());
+	}
+
+	private void HandleAiAsideFileDropPaths(IEnumerable<string?> files)
+	{
+		if (_aiAsideBrowser == null || !_aiAsideBrowser.IsBrowserInitialized || _aiAsideBrowser.IsDisposed)
+		{
+			return;
+		}
+		List<object> payload = new List<object>();
+		foreach (string? rawPath in files)
+		{
+			if (string.IsNullOrWhiteSpace(rawPath) || !File.Exists(rawPath))
+			{
+				continue;
+			}
+			try
+			{
+				FileInfo fi = new FileInfo(rawPath);
+				string ext = fi.Extension.ToLowerInvariant();
+				bool isImg = ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".webp";
+				string mime = ext switch
+				{
+					".png" => "image/png",
+					".jpg" or ".jpeg" => "image/jpeg",
+					".webp" => "image/webp",
+					".txt" => "text/plain",
+					".md" => "text/markdown",
+					".json" => "application/json",
+					".csv" => "text/csv",
+					_ => "application/octet-stream"
+				};
+				string? base64 = fi.Length <= 8 * 1024 * 1024 ? Convert.ToBase64String(File.ReadAllBytes(rawPath)) : null;
+				payload.Add(new { name = fi.Name, path = fi.FullName, size = fi.Length, mime, isImage = isImg, base64 });
+			}
+			catch
+			{
+			}
+		}
+		if (payload.Count == 0)
+		{
+			return;
+		}
+		string json = JsonSerializer.Serialize(payload);
+		string script = $@"(() => {{
+  const items = {json};
+  const dt = new DataTransfer();
+  for (const it of items) {{
+    if (it.base64) {{
+      const bin = atob(it.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const f = new File([bytes], it.name, {{ type: it.mime }});
+      try {{ Object.defineProperty(f, 'path', {{ value: it.path }}); }} catch {{}}
+      dt.items.add(f);
+    }}
+  }}
+  const composer = document.getElementById('composerInput') || document.querySelector('textarea');
+  if (composer) {{
+    if (dt.files.length > 0) {{
+      const ev = new ClipboardEvent('paste', {{ bubbles: true, cancelable: true, clipboardData: dt }});
+      composer.dispatchEvent(ev);
+    }}
+    const paths = items.map(x => x.path).filter(Boolean);
+    if (paths.length) {{
+      const cur = composer.value || '';
+      const hints = paths.filter(p => !cur.includes(p)).map(p => '[첨부 파일 경로: ' + p + ']');
+      if (hints.length) {{
+        const hintText = hints.join('\n');
+        composer.value = cur ? (cur + '\n' + hintText) : hintText;
+        composer.dispatchEvent(new Event('input', {{ bubbles: true }}));
+      }}
+    }}
+    composer.focus();
+  }}
+}})();";
+		_aiAsideBrowser.ExecuteScriptAsync(script);
+	}
+
+	private void SaveAiAsideClipboardImageHint()
+	{
+		if (_aiAsideBrowser == null || !_aiAsideBrowser.IsBrowserInitialized || _aiAsideBrowser.IsDisposed)
+		{
+			return;
+		}
+		try
+		{
+			using Image? img = Clipboard.GetImage();
+			if (img == null)
+			{
+				return;
+			}
+			string tempDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OnlyChat", "temp");
+			Directory.CreateDirectory(tempDir);
+			string savedPath = Path.Combine(tempDir, $"3f-paste-{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}.png");
+			img.Save(savedPath, System.Drawing.Imaging.ImageFormat.Png);
+			string pathJson = JsonSerializer.Serialize("[첨부 이미지 경로: " + savedPath + "]");
+			_ = Task.Run(async () =>
+			{
+				await Task.Delay(80).ConfigureAwait(false);
+				if (!base.IsDisposed && _aiAsideBrowser != null && !_aiAsideBrowser.IsDisposed)
+				{
+					_aiAsideBrowser.ExecuteScriptAsync($@"(() => {{
+  const c = document.getElementById('composerInput') || document.querySelector('textarea');
+  if (!c) return;
+  const h = {pathJson};
+  if (!(c.value || '').includes(h)) {{
+    c.value = c.value ? (c.value + '\n' + h) : h;
+    c.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  }}
+}})();");
+				}
+			});
+		}
+		catch
+		{
+		}
+	}
+
 	private void OpenOnlyChatAi()
 	{
-		if (!OnlyChatLauncher.TryLaunch(out string error))
+		if (!_aiAsidePanel.Visible)
 		{
-			MessageBox.Show(this, error, "Only Chat", MessageBoxButtons.OK, MessageBoxIcon.Asterisk);
+			if (!File.Exists(Path.Combine(_dataRoot, "Integrations", "OnlyChat.token")))
+			{
+				_controlServer.EnableForOnlyChat(_active?.Browser?.Address);
+			}
+			_aiAsideSplitter.Visible = true;
+			_aiAsidePanel.Visible = true;
+			SaveAiAsideState();
+			_ = EnsureAiAsideBrowserLoadedAsync();
+		}
+		else
+		{
+			_aiAsidePanel.Visible = false;
+			_aiAsideSplitter.Visible = false;
+			SaveAiAsideState();
 		}
 	}
 
@@ -6512,6 +7913,133 @@ internal sealed class MainForm : Form
 		return ToControlSnapshot(source);
 	}
 
+	internal async Task<object> InjectPublishDraftAsync(string platform, string? url, string title, string subtitle, string body)
+	{
+		string targetUrl = !string.IsNullOrWhiteSpace(url)
+			? url.Trim()
+			: (platform == "naver" ? "https://blog.naver.com/GoBlogWrite.naver" : "https://brunch.co.kr/write");
+
+		// Backup manuscript to Windows clipboard so user can also paste immediately after login if needed
+		try
+		{
+			string clipText = string.IsNullOrWhiteSpace(title) ? body : $"{title}\n\n{body}";
+			if (!string.IsNullOrEmpty(clipText))
+			{
+				Clipboard.SetText(clipText);
+			}
+		}
+		catch
+		{
+		}
+
+		try
+		{
+			if (WindowState == FormWindowState.Minimized)
+			{
+				WindowState = FormWindowState.Normal;
+			}
+			ShowWindow(Handle, SW_RESTORE);
+			BringToFront();
+			Activate();
+			SetForegroundWindow(Handle);
+		}
+		catch
+		{
+		}
+
+		AddTab(targetUrl, activate: true, agentOwned: false);
+		BrowserTab? tab = _active;
+		if (tab?.Browser == null)
+		{
+			throw new InvalidOperationException("3F could not open publish tab.");
+		}
+		tab.Surface.CreateControl();
+		tab.Browser.CreateControl();
+		if (!tab.Browser.IsBrowserInitialized)
+		{
+			await WaitForBrowserInitializedAsync(tab.Browser).ConfigureAwait(continueOnCapturedContext: true);
+		}
+		await WaitForControlPageReadyAsync(tab.Browser).ConfigureAwait(continueOnCapturedContext: true);
+		await Task.Delay(700).ConfigureAwait(continueOnCapturedContext: true);
+
+		string payloadJson = JsonSerializer.Serialize(new
+		{
+			platform,
+			title,
+			subtitle,
+			body
+		});
+
+		string script = $@"(() => {{
+			const payload = {payloadJson};
+			const url = window.location.href || '';
+			if (url.includes('accounts.kakao.com') || url.includes('nid.naver.com') || url.includes('/auth')) {{
+				return JSON.stringify({{ injected: false, needsLogin: true, url, titleFound: false, bodyFound: false }});
+			}}
+			const setText = (el, text, asHtml) => {{
+				if (!el) return false;
+				el.focus();
+				if ('value' in el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {{
+					el.value = text;
+					el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+					el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+					return true;
+				}}
+				if (asHtml) {{
+					const lines = String(text || '').split(/\r?\n/);
+					el.innerHTML = lines.map(l => {{
+						const esc = l.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+						return esc.trim().length ? '<p>' + esc + '</p>' : '<p><br></p>';
+					}}).join('');
+				}} else {{
+					el.textContent = text;
+				}}
+				el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+				el.dispatchEvent(new Event('keyup', {{ bubbles: true }}));
+				el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+				return true;
+			}};
+			let titleEl = null;
+			let subEl = null;
+			let bodyEl = null;
+			if (payload.platform === 'naver') {{
+				const frame = document.querySelector('iframe#mainFrame');
+				const doc = (frame && frame.contentDocument) ? frame.contentDocument : document;
+				titleEl = doc.querySelector('.se-title-text [contenteditable=""true""], .se-documentTitle [contenteditable=""true""], input[placeholder*=""제목""]');
+				bodyEl = doc.querySelector('.se-component.se-text [contenteditable=""true""], .se-main-container [contenteditable=""true""]');
+			}} else {{
+				titleEl = document.querySelector('.wrap_project_title .project_title, .project_title, [data-ph*=""제목""], .tit_subject[contenteditable=""true""]');
+				subEl = document.querySelector('.wrap_sub_title .sub_title, .sub_title, [data-ph*=""소제목""]');
+				bodyEl = document.querySelector('.wrap_body .body[contenteditable=""true""], .wrap_body [contenteditable=""true""], .editor_area [contenteditable=""true""], [contenteditable=""true""].body');
+			}}
+			const titleFound = setText(titleEl, payload.title || '', false);
+			if (subEl && payload.subtitle) setText(subEl, payload.subtitle, false);
+			const bodyFound = setText(bodyEl, payload.body || '', true);
+			return JSON.stringify({{ injected: Boolean(titleFound || bodyFound), needsLogin: false, url, titleFound, bodyFound }});
+		}})()";
+
+		try
+		{
+			JavascriptResponse resp = await tab.Browser.EvaluateScriptAsync(script).ConfigureAwait(continueOnCapturedContext: true);
+			if (resp.Success && resp.Result is string rawJson && !string.IsNullOrWhiteSpace(rawJson))
+			{
+				return JsonDocument.Parse(rawJson).RootElement.Clone();
+			}
+		}
+		catch
+		{
+		}
+
+		return new
+		{
+			injected = false,
+			needsLogin = false,
+			url = tab.Browser.Address ?? targetUrl,
+			titleFound = false,
+			bodyFound = false
+		};
+	}
+
 	private BrowserControlSnapshot ToControlSnapshot(BrowserTab tab, string? url = null)
 	{
 		return new BrowserControlSnapshot(Math.Max(0, _browserTabs.IndexOf(tab)), tab.Title, url ?? tab.Browser?.Address ?? string.Empty, !tab.AgentOwned && tab == _active, tab.Id, tab.AgentOwned);
@@ -6524,10 +8052,20 @@ internal sealed class MainForm : Form
 		{
 			throw new ArgumentException("A selected 3F tab ID cannot be empty.");
 		}
-		BrowserTab browserTab = ((tabId2 == null) ? _controlTab : _browserTabs.FirstOrDefault((BrowserTab candidate) => string.Equals(candidate.Id, tabId2, StringComparison.Ordinal)));
+		BrowserTab browserTab = ((tabId2 == null)
+			? (_controlTab ?? (!_aiIsolateToAgentTabOnly ? _active : null))
+			: _browserTabs.FirstOrDefault((BrowserTab candidate) => string.Equals(candidate.Id, tabId2, StringComparison.Ordinal)));
 		if (browserTab == null)
 		{
 			throw new InvalidOperationException((tabId2 == null) ? "3F has no Only Chat browser tab." : "The selected 3F tab no longer exists. Refresh the tab list and select it again.");
+		}
+		if (browserTab.FocusFensePolicyControl)
+		{
+			throw new InvalidOperationException("FocusFense policy control tab cannot be accessed.");
+		}
+		if (_aiIsolateToAgentTabOnly && !browserTab.AgentOwned)
+		{
+			throw new InvalidOperationException("독립 AI 탭(방해 금지) 모드가 켜져 있어 사용자의 탭은 건드릴 수 없습니다. AI 전용 탭만 사용됩니다.");
 		}
 		if (browserTab.Browser == null || browserTab.Browser.IsDisposed || !browserTab.Browser.IsBrowserInitialized)
 		{
@@ -6539,11 +8077,11 @@ internal sealed class MainForm : Form
 	internal Task<object> CloseControlTabAsync(string? tabId = null)
 	{
 		BrowserTab browserTab = ((tabId == null) ? _controlTab : ResolveControlTab(tabId));
-		if (tabId != null && browserTab.AgentOwned)
+		if (browserTab != null && browserTab.FocusFensePolicyControl)
 		{
-			throw new ArgumentException("Explicit tab close is only available for a selected user tab.");
+			throw new ArgumentException("FocusFense policy control tab cannot be closed.");
 		}
-		if (tabId != null && _browserTabs.Count((BrowserTab candidate) => !candidate.AgentOwned) <= 1)
+		if (tabId != null && browserTab != null && !browserTab.AgentOwned && _browserTabs.Count((BrowserTab candidate) => !candidate.AgentOwned) <= 1)
 		{
 			throw new InvalidOperationException("3F will not close the final user tab through the Only Chat bridge.");
 		}
@@ -6572,36 +8110,14 @@ internal sealed class MainForm : Form
 		return (javascriptResponse.Success && javascriptResponse.Result is string text) ? text : string.Empty;
 	}
 
-	internal async Task<string> GetControlAriaAsync(string? tabId = null)
+	internal Task<string> GetControlAriaAsync(string? tabId = null)
 	{
-		ChromiumWebBrowser browser = ResolveControlTab(tabId).Browser;
-		if (!IsHttpPage(await ReadControlUrlAsync(browser)))
-		{
-			return "3F page is still loading. Retry shortly.";
-		}
-		string script = "(() => { let n=0; return [...document.querySelectorAll('a[href],button,input,textarea,select,[role=button],[role=link],[role=textbox]')].slice(0,100).map(e=>{const id='3f-agent-'+(++n);e.dataset.threeFAgentId=id;return '['+id+'] '+(e.getAttribute('role')||e.tagName.toLowerCase())+' '+String(e.getAttribute('aria-label')||e.innerText||e.value||e.placeholder||e.title||'').trim().replace(/\\s+/g,' ').slice(0,160)}).join('\\n')+'\\n'+(document.body?.innerText||'').slice(0,6000) })()";
-		JavascriptResponse javascriptResponse = await browser.EvaluateScriptAsync(script).WaitAsync(TimeSpan.FromSeconds(10.0));
-		return (javascriptResponse.Success && javascriptResponse.Result is string text) ? text : string.Empty;
+		return GetControlAriaV2Async(tabId);
 	}
 
-	internal async Task<string> ActControlPageAsync(string action, string? tabId = null)
+	internal Task<string> ActControlPageAsync(string action, string? tabId = null)
 	{
-		ChromiumWebBrowser browser = ResolveControlTab(tabId).Browser;
-		if (!IsHttpPage(await ReadControlUrlAsync(browser)))
-		{
-			return "3F page is still loading. Retry shortly.";
-		}
-		Match match = Regex.Match(action ?? string.Empty, "^(click|type|fill)\\s+\\[?(3f-agent-\\d+)\\]?\\s*(.*)$", RegexOptions.IgnoreCase);
-		if (!match.Success)
-		{
-			throw new ArgumentException("Supported actions: click [3f-agent-N], type [3f-agent-N] text.");
-		}
-		string value = match.Groups[1].Value.ToLowerInvariant();
-		string value2 = match.Groups[2].Value;
-		string value3 = JsonSerializer.Serialize(match.Groups[3].Value);
-		string script = $"(() => {{const e=document.querySelector('[data-three-f-agent-id=\\\"{value2}\\\"]');if(!e)return 'Target not found';if({JsonSerializer.Serialize(value)}==='click'){{e.click();return 'Clicked';}}if(!('value' in e))return 'Target is not editable';const s=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(e),'value')?.set;s?s.call(e,{value3}):(e.value={value3});e.dispatchEvent(new Event('input',{{bubbles:true}}));e.dispatchEvent(new Event('change',{{bubbles:true}}));return 'Typed';}})()";
-		JavascriptResponse javascriptResponse = await browser.EvaluateScriptAsync(script).WaitAsync(TimeSpan.FromSeconds(10.0));
-		return (!javascriptResponse.Success) ? "Page action failed" : (javascriptResponse.Result?.ToString() ?? string.Empty);
+		return ActControlPageV2Async(action, tabId);
 	}
 
 	private static bool IsHttpPage(string? value)
@@ -6682,8 +8198,13 @@ internal sealed class MainForm : Form
 
 	private void ChangeZoom(double amount)
 	{
-		ChromiumWebBrowser chromiumWebBrowser = _active?.Browser;
-		chromiumWebBrowser?.GetBrowser().GetHost().SetZoomLevel(Math.Clamp(chromiumWebBrowser.GetBrowser().GetHost().GetZoomLevel() + amount, -5.0, 5.0));
+		IBrowser? browser = _active?.Browser?.GetBrowser();
+		IBrowserHost? host = browser?.GetHost();
+		if (host == null)
+		{
+			return;
+		}
+		host.SetZoomLevel(Math.Clamp(host.GetZoomLevel() + amount, -5.0, 5.0));
 	}
 
 	private void SetRuleStatus(string value)
@@ -7081,17 +8602,294 @@ internal sealed class MainForm : Form
 				return;
 			}
 		}
-		BackColor = BrowserDesignTokens.Current.Canvas;
-		ForeColor = BrowserDesignTokens.Current.Text;
+		bool night = _appearance.NightMode;
+		Color canvasColor = night ? Color.FromArgb(21, 19, 27) : BrowserDesignTokens.Current.Canvas;
+		Color surfaceColor = night ? Color.FromArgb(30, 27, 38) : BrowserDesignTokens.Current.Surface;
+		Color raisedColor = night ? Color.FromArgb(38, 34, 48) : BrowserDesignTokens.Current.Raised;
+		Color textColor = night ? Color.FromArgb(239, 234, 248) : BrowserDesignTokens.Current.Text;
+		Color hoverColor = night ? Color.FromArgb(48, 43, 64) : Color.FromArgb(229, 220, 245);
+		BackColor = canvasColor;
+		ForeColor = textColor;
 		Font = new Font(BrowserDesignTokens.Current.FontFamily, BrowserDesignTokens.Current.FontSize);
-		_layout.BackColor = BrowserDesignTokens.Current.Canvas;
-		_toolbar.BackColor = BrowserDesignTokens.Current.Canvas;
+		_layout.BackColor = canvasColor;
+		_toolbar.BackColor = canvasColor;
+		_addressFrame.BackColor = raisedColor;
 		_addressFrame.BorderColor = BrowserDesignTokens.Current.Accent;
+		_address.BackColor = raisedColor;
+		_address.ForeColor = textColor;
+		_bookmarks.BackColor = canvasColor;
+		_tabs.BackColor = canvasColor;
+		_newTabButton.ForeColor = textColor;
+		_newTabButton.FlatAppearance.MouseOverBackColor = hoverColor;
+		foreach (Button wbtn in new[] { _minimizeWindowButton, _maximizeWindowButton, _closeWindowButton })
+		{
+			if (!wbtn.IsDisposed)
+			{
+				wbtn.ForeColor = textColor;
+				wbtn.FlatAppearance.MouseOverBackColor = (wbtn == _closeWindowButton) ? Color.FromArgb(196, 43, 28) : hoverColor;
+			}
+		}
+		if (_nightModeButton != null && !_nightModeButton.IsDisposed)
+		{
+			_nightModeButton.Text = night ? "☀" : "🌙";
+			_nightModeButton.ForeColor = textColor;
+		}
+		foreach (Control c in _toolbar.Controls)
+		{
+			if (c is Button btn)
+			{
+				btn.ForeColor = textColor;
+			}
+		}
+		foreach (Control c in _bookmarks.Controls)
+		{
+			if (c is Button bbtn)
+			{
+				bbtn.ForeColor = textColor;
+				bbtn.FlatAppearance.MouseOverBackColor = hoverColor;
+			}
+		}
+		foreach (Control lc in _layout.Controls)
+		{
+			if (lc is FlowLayoutPanel rail && rail != _tabs && rail != _bookmarks && rail != _windowControls)
+			{
+				foreach (Control rc in rail.Controls)
+				{
+					if (rc is Button rbtn)
+					{
+						rbtn.ForeColor = textColor;
+						rbtn.FlatAppearance.MouseOverBackColor = hoverColor;
+					}
+				}
+			}
+		}
 		foreach (BrowserTab browserTab in _browserTabs)
 		{
 			RefreshTabLabel(browserTab);
 		}
 		Invalidate(invalidateChildren: true);
+	}
+
+	private void ToggleNightMode()
+	{
+		_appearance = _appearance with { NightMode = !_appearance.NightMode };
+		try
+		{
+			AppearanceSettingsStore.Save(_dataRoot, _appearance);
+		}
+		catch
+		{
+		}
+		ApplyTheme();
+		ApplyNightModeToAllBrowsers();
+	}
+
+	private void ApplyNightModeToAllBrowsers()
+	{
+		foreach (BrowserTab tab in _browserTabs.ToArray())
+		{
+			if (tab.Browser != null && !tab.Browser.IsDisposed && tab.Browser.IsBrowserInitialized)
+			{
+				_ = ApplyNightModeToBrowserAsync(tab.Browser);
+			}
+		}
+		if (_aiAsideBrowser != null && !_aiAsideBrowser.IsDisposed && _aiAsideBrowser.IsBrowserInitialized)
+		{
+			_ = ApplyNightModeToBrowserAsync(_aiAsideBrowser);
+		}
+	}
+
+	private static void SetEmulatedColorScheme(ChromiumWebBrowser browser, bool dark)
+	{
+		try
+		{
+			IBrowserHost? host = browser.GetBrowser()?.GetHost();
+			if (host != null)
+			{
+				Dictionary<string, object> paramsDict = new Dictionary<string, object>
+				{
+					["media"] = string.Empty,
+					["features"] = new object[]
+					{
+						new Dictionary<string, object>
+						{
+							["name"] = "prefers-color-scheme",
+							["value"] = dark ? "dark" : "light"
+						}
+					}
+				};
+				host.ExecuteDevToolsMethod(0, "Emulation.setEmulatedMedia", paramsDict);
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	private async Task ApplyNightModeToBrowserAsync(ChromiumWebBrowser browser)
+	{
+		if (base.IsDisposed || browser.IsDisposed || !browser.IsBrowserInitialized)
+		{
+			return;
+		}
+		bool night = _appearance.NightMode;
+		SetEmulatedColorScheme(browser, night);
+		if (night)
+		{
+			await Task.Delay(150).ConfigureAwait(true);
+		}
+		if (base.IsDisposed || browser.IsDisposed || !browser.CanExecuteJavascriptInMainFrame)
+		{
+			return;
+		}
+		string script = night
+			? @"(() => {
+  const cleanupThreefNight = () => {
+    document.getElementById('threef-night-mode-style')?.remove();
+    if (window.__3fNightObserver) { window.__3fNightObserver.disconnect(); delete window.__3fNightObserver; }
+    document.querySelectorAll('[data-threef-night-bg]').forEach(el => { el.style.removeProperty('background-color'); delete el.dataset.threefNightBg; });
+    document.querySelectorAll('[data-threef-night-fg]').forEach(el => { el.style.removeProperty('color'); delete el.dataset.threefNightFg; });
+    document.querySelectorAll('[data-threef-night-icon]').forEach(el => { el.style.removeProperty('filter'); delete el.dataset.threefNightIcon; });
+  };
+  const host = location.hostname.toLowerCase();
+  const isYoutube = /(^|\.)youtube\.com$/.test(host);
+  const isChatGpt = /(^|\.)(chatgpt\.com|chat\.openai\.com)$/.test(host);
+  const isNativeDarkSite = isYoutube || isChatGpt || /(^|\.)(claude\.ai|gemini\.google\.com|github\.com)$/.test(host);
+  if (isNativeDarkSite) {
+    cleanupThreefNight();
+    if (isYoutube) document.documentElement.setAttribute('dark', '');
+    if (isChatGpt) {
+      document.documentElement.classList.add('dark');
+      document.documentElement.classList.remove('light');
+      document.documentElement.style.colorScheme = 'dark';
+    }
+    return;
+  }
+  const parseRgb = (str) => {
+    const m = String(str || '').match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+    if (!m) return null;
+    const a = m[4] === undefined ? 1 : parseFloat(m[4]);
+    return { r: +m[1], g: +m[2], b: +m[3], a };
+  };
+  const lum = (c) => (0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b) / 255;
+  const isNeutralLight = (c) => c && c.a > 0.25 && c.r > 195 && c.g > 195 && c.b > 195 && (Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b)) < 38;
+  const isNeutralDark = (c) => c && c.a > 0.25 && c.r < 95 && c.g < 95 && c.b < 95 && (Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b)) < 38;
+  const bodyBg = parseRgb(getComputedStyle(document.body || document.documentElement).backgroundColor);
+  const htmlBg = parseRgb(getComputedStyle(document.documentElement).backgroundColor);
+  const effectiveBg = (bodyBg && bodyBg.a > 0.2) ? bodyBg : htmlBg;
+  const alreadyDark = (effectiveBg && effectiveBg.a > 0.2 && lum(effectiveBg) < 0.35)
+    || document.documentElement.classList.contains('dark')
+    || document.documentElement.getAttribute('data-theme') === 'dark'
+    || getComputedStyle(document.documentElement).colorScheme === 'dark';
+  const isDocsSuite = /(^|\.)docs\.google\.com$/i.test(location.hostname);
+  if (alreadyDark && !isDocsSuite) {
+    cleanupThreefNight();
+    return;
+  }
+  if (!document.getElementById('threef-night-mode-style')) {
+    const st = document.createElement('style');
+    st.id = 'threef-night-mode-style';
+    st.textContent = `
+      :root { color-scheme: dark !important; }
+      html, body { background-color: #16151d !important; color: #e8e4f0 !important; }
+      img, picture, video, canvas, svg, [role='img'] { filter: none !important; }
+      ${isDocsSuite ? `
+        #waffle-grid-container canvas,
+        .grid-container canvas,
+        .kix-canvas-tile-content,
+        .punch-viewer-content canvas {
+          filter: invert(0.90) hue-rotate(180deg) contrast(0.95) !important;
+        }
+        .docs-icon-img,
+        .goog-toolbar-button .docs-icon-img-container,
+        .goog-toolbar-menu-button .docs-icon-img-container {
+          filter: brightness(0) invert(0.88) !important;
+        }
+        .docs-titlebar-badges .docs-icon-img,
+        .docs-gm-app-switcher .docs-icon-img {
+          filter: none !important;
+        }
+      ` : ''}
+    `;
+    (document.head || document.documentElement).appendChild(st);
+  }
+  const isDarkMonochromeSvg = (svg) => {
+    const shapes = svg.querySelectorAll('path,rect,circle,polygon,polyline,line');
+    if (shapes.length === 0 || shapes.length > 24) return false;
+    let hasDark = false;
+    for (const sh of shapes) {
+      const cs = getComputedStyle(sh);
+      const f = parseRgb(cs.fill);
+      const s = parseRgb(cs.stroke);
+      for (const c of [f, s]) {
+        if (!c || c.a < 0.2) continue;
+        const chroma = Math.max(c.r, c.g, c.b) - Math.min(c.r, c.g, c.b);
+        if (chroma >= 35) return false;
+        if (lum(c) < 0.42) hasDark = true;
+      }
+    }
+    if (hasDark) return true;
+    const svgColor = parseRgb(getComputedStyle(svg).color);
+    if (svgColor && svgColor.a > 0.2 && (Math.max(svgColor.r, svgColor.g, svgColor.b) - Math.min(svgColor.r, svgColor.g, svgColor.b)) < 35 && lum(svgColor) < 0.42) {
+      return true;
+    }
+    return false;
+  };
+  const processNode = (el) => {
+    if (!(el instanceof Element)) return;
+    if (el.tagName === 'SVG' || el instanceof SVGElement) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.width <= 48 && rect.height > 0 && rect.height <= 48 && isDarkMonochromeSvg(el)) {
+        el.dataset.threefNightIcon = '1';
+        el.style.setProperty('filter', 'brightness(0) invert(0.9)', 'important');
+      }
+      return;
+    }
+    if (el.matches('img,picture,video,canvas,[role=""img""],script,style,link')) return;
+    const cs = getComputedStyle(el);
+    const bg = parseRgb(cs.backgroundColor);
+    if (isNeutralLight(bg)) {
+      el.dataset.threefNightBg = '1';
+      el.style.setProperty('background-color', el.matches('input,textarea,select,button') ? '#262433' : '#1e1d28', 'important');
+    }
+    const fg = parseRgb(cs.color);
+    if (isNeutralDark(fg)) {
+      el.dataset.threefNightFg = '1';
+      el.style.setProperty('color', '#e8e4f0', 'important');
+    }
+    const bc = parseRgb(cs.borderTopColor);
+    if (isNeutralLight(bc)) {
+      el.style.setProperty('border-color', '#343045', 'important');
+    }
+  };
+  const scan = () => {
+    const nodes = document.querySelectorAll('body,main,header,nav,aside,footer,section,article,div,table,tr,td,th,ul,ol,li,form,input,textarea,select,button,p,span,h1,h2,h3,h4,h5,h6,a,label,svg');
+    for (let i = 0; i < nodes.length && i < 3000; i++) processNode(nodes[i]);
+  };
+  scan();
+  if (!window.__3fNightObserver) {
+    let t = null;
+    window.__3fNightObserver = new MutationObserver(() => {
+      clearTimeout(t);
+      t = setTimeout(scan, 180);
+    });
+    window.__3fNightObserver.observe(document.documentElement, { childList: true, subtree: true });
+  }
+})();"
+			: @"(() => {
+  document.getElementById('threef-night-mode-style')?.remove();
+  if (window.__3fNightObserver) { window.__3fNightObserver.disconnect(); delete window.__3fNightObserver; }
+  document.querySelectorAll('[data-threef-night-bg]').forEach(el => { el.style.removeProperty('background-color'); delete el.dataset.threefNightBg; });
+  document.querySelectorAll('[data-threef-night-fg]').forEach(el => { el.style.removeProperty('color'); delete el.dataset.threefNightFg; });
+  document.querySelectorAll('[data-threef-night-icon]').forEach(el => { el.style.removeProperty('filter'); delete el.dataset.threefNightIcon; });
+})();";
+		try
+		{
+			browser.ExecuteScriptAsync(script, "3f://night-mode.js");
+		}
+		catch
+		{
+		}
 	}
 
 	private void RefreshTabLabel(BrowserTab tab)
@@ -7100,10 +8898,17 @@ internal sealed class MainForm : Form
 		{
 			tab.Button.Text = tab.Title;
 			bool flag = tab == _active;
-			tab.Button.BackColor = (flag ? BrowserDesignTokens.Current.Surface : Color.Transparent);
-			tab.Button.ForeColor = BrowserDesignTokens.Current.Text;
+			bool night = _appearance.NightMode;
+			Color surface = night ? Color.FromArgb(30, 27, 38) : BrowserDesignTokens.Current.Surface;
+			Color text = night ? Color.FromArgb(239, 234, 248) : BrowserDesignTokens.Current.Text;
+			tab.Button.BackColor = (flag ? surface : Color.Transparent);
+			tab.Button.ForeColor = text;
 			tab.Button.FlatAppearance.BorderSize = (flag ? 1 : 0);
 			tab.Button.FlatAppearance.BorderColor = BrowserDesignTokens.Current.Accent;
+			foreach (Control child in tab.Button.Controls)
+			{
+				child.ForeColor = text;
+			}
 		}
 	}
 
@@ -7475,6 +9280,12 @@ internal sealed class MainForm : Form
 		base.OnFormClosed(e);
 	}
 
+	private string _lastBlockedNotifyHost = string.Empty;
+	private DateTime _lastBlockedNotifyUtc = DateTime.MinValue;
+	private Label? _blockedBannerLabel;
+	private System.Windows.Forms.Timer? _blockedBannerTimer;
+	private NotifyIcon? _blockedNotifyIcon;
+
 	private void ReportBlocked(string host)
 	{
 		string host2 = host;
@@ -7487,9 +9298,98 @@ internal sealed class MainForm : Form
 			BeginInvoke(delegate
 			{
 				_status.Text = "FocusFense blocked " + host2 + " · rules " + _rules.RulesRevision;
+				DateTime now = DateTime.UtcNow;
+				if (string.Equals(_lastBlockedNotifyHost, host2, StringComparison.OrdinalIgnoreCase) &&
+					(now - _lastBlockedNotifyUtc).TotalSeconds < 3.0)
+				{
+					return;
+				}
+				_lastBlockedNotifyHost = host2;
+				_lastBlockedNotifyUtc = now;
+				ShowBlockedAlert(host2);
 			});
 		}
 		catch (InvalidOperationException)
+		{
+		}
+	}
+
+	private void ShowBlockedAlert(string host)
+	{
+		if (base.IsDisposed || _backgroundQaMode)
+		{
+			return;
+		}
+		string msg = $"🚫 사이트 차단됨: {host} (FocusFense 규칙)";
+		if (_blockedBannerLabel == null)
+		{
+			_blockedBannerLabel = new Label
+			{
+				AutoSize = false,
+				Height = 36,
+				TextAlign = ContentAlignment.MiddleCenter,
+				BackColor = Color.FromArgb(148, 42, 34),
+				ForeColor = Color.FromArgb(245, 239, 230),
+				Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+				Padding = new Padding(12, 0, 12, 0),
+				Visible = false,
+				Cursor = Cursors.Hand
+			};
+			_blockedBannerLabel.Click += delegate
+			{
+				if (_blockedBannerLabel != null)
+				{
+					_blockedBannerLabel.Visible = false;
+				}
+			};
+			Controls.Add(_blockedBannerLabel);
+		}
+		_blockedBannerLabel.Text = msg;
+		int bannerWidth = Math.Clamp(ClientSize.Width - 48, 280, 680);
+		_blockedBannerLabel.Bounds = new Rectangle((ClientSize.Width - bannerWidth) / 2, 92, bannerWidth, 36);
+		_blockedBannerLabel.Visible = true;
+		_blockedBannerLabel.BringToFront();
+
+		if (_blockedBannerTimer == null)
+		{
+			_blockedBannerTimer = new System.Windows.Forms.Timer { Interval = 6000 };
+			_blockedBannerTimer.Tick += delegate
+			{
+				_blockedBannerTimer?.Stop();
+				if (_blockedBannerLabel != null && !_blockedBannerLabel.IsDisposed)
+				{
+					_blockedBannerLabel.Visible = false;
+				}
+			};
+		}
+		_blockedBannerTimer.Stop();
+		_blockedBannerTimer.Start();
+
+		try
+		{
+			if (_blockedNotifyIcon == null)
+			{
+				_blockedNotifyIcon = new NotifyIcon
+				{
+					Icon = Icon ?? SystemIcons.Warning,
+					Visible = true,
+					Text = "3F Browser"
+				};
+				FormClosed += delegate
+				{
+					if (_blockedNotifyIcon != null)
+					{
+						_blockedNotifyIcon.Visible = false;
+						_blockedNotifyIcon.Dispose();
+						_blockedNotifyIcon = null;
+					}
+					_blockedBannerTimer?.Dispose();
+					_blockedBannerTimer = null;
+				};
+			}
+			_blockedNotifyIcon.ShowBalloonTip(4000, "3F Browser · 사이트 차단 알림", $"{host} 사이트가 FocusFense 규칙에 의해 차단되었습니다.", ToolTipIcon.Warning);
+		}
+		catch
 		{
 		}
 	}
