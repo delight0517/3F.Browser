@@ -382,6 +382,11 @@
                 state.page=currentPage; state.queryBlocked=queryBlocked; state.scanned=scanned; state.hidden=hidden;
                 state.scanCount++; state.lastScanMilliseconds=performance.now()-scanStarted; state.totalScanMilliseconds+=state.lastScanMilliseconds;
                 if (!roots) rebindObserverRoots();
+                // The host can request visibility before DOMContentLoaded starts the filter.
+                if (google && document.readyState !== 'loading' &&
+                    (queryBlocked || document.querySelector('#search,#rso,#islmp,#islrg'))) {
+                  window.__3fGoogleSerpPrepaintRelease?.(true);
+                }
               };
               const pending = new Set();
               const enqueueChangedNode = node => {
