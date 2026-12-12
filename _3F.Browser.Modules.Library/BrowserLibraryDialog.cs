@@ -90,6 +90,7 @@ internal sealed class BrowserLibraryDialog : Form
 			});
 		}
 		_items.ContextMenuStrip = contextMenu;
+		BrowserDesignTokens.ApplyMenuTheme(contextMenu);
 
 		Panel searchBar = new Panel
 		{

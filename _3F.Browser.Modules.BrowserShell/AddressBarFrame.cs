@@ -41,9 +41,9 @@ internal sealed class AddressBarFrame : Panel
 		{
 			return;
 		}
-		float num = 1f;
-		RectangleF rectangleF = new RectangleF(num, num, (float)width - 2f - 1f, (float)height - 2f - 1f);
-		float num2 = Math.Min(17f, Math.Min(rectangleF.Width, rectangleF.Height) / 2f);
+		float num = 0.5f;
+		RectangleF rectangleF = new RectangleF(num, num, (float)width - 2f, (float)height - 2f);
+		float num2 = Math.Min(4f, Math.Min(rectangleF.Width, rectangleF.Height) / 2f);
 		if (num2 < 1f)
 		{
 			return;
@@ -56,7 +56,7 @@ internal sealed class AddressBarFrame : Panel
 		graphicsPath.AddArc(rectangleF.Left, rectangleF.Bottom - num3, num3, num3, 90f, 90f);
 		graphicsPath.CloseFigure();
 		e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-		using Pen pen = new Pen(BorderColor, 2f);
+		using Pen pen = new Pen(BorderColor, 1f);
 		e.Graphics.DrawPath(pen, graphicsPath);
 	}
 }

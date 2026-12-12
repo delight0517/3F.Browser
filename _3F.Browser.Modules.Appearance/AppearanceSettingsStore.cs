@@ -25,7 +25,7 @@ internal static class AppearanceSettingsStore
 
 
 		[JsonPropertyName("accentHex")]
-		public string AccentHex { get; set; } = "#7950D9";
+		public string AccentHex { get; set; } = "#4F8EF7";
 
 
 		[JsonPropertyName("fontFamily")]

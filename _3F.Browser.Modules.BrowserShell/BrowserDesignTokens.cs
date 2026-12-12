@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using System.Threading;
+using System.Windows.Forms;
 using _3F.Browser.Modules.Appearance;
 
 namespace _3F.Browser.Modules.BrowserShell;
@@ -28,35 +29,35 @@ internal sealed class BrowserDesignTokens : IDisposable
 
 
 		[JsonPropertyName("canvas")]
-		public string? Canvas { get; set; } = "#F4F0FA";
+		public string? Canvas { get; set; } = "#111215";
 
 
 		[JsonPropertyName("surface")]
-		public string? Surface { get; set; } = "#FFF9FC";
+		public string? Surface { get; set; } = "#181A1F";
 
 
 		[JsonPropertyName("raised")]
-		public string? Raised { get; set; } = "#FFFFFF";
+		public string? Raised { get; set; } = "#20232A";
 
 
 		[JsonPropertyName("accent")]
-		public string? Accent { get; set; } = "#7950D9";
+		public string? Accent { get; set; } = "#4F8EF7";
 
 
 		[JsonPropertyName("text")]
-		public string? Text { get; set; } = "#20172C";
+		public string? Text { get; set; } = "#EDF0F5";
 
 
 		[JsonPropertyName("muted")]
-		public string? Muted { get; set; } = "#777082";
+		public string? Muted { get; set; } = "#8B929E";
 
 
 		[JsonPropertyName("warning")]
-		public string? Warning { get; set; } = "#B54561";
+		public string? Warning { get; set; } = "#E05D5D";
 
 
 		[JsonPropertyName("border")]
-		public string? Border { get; set; } = "#D9D0E5";
+		public string? Border { get; set; } = "#2C303A";
 
 
 		[JsonPropertyName("fontFamily")]
@@ -76,7 +77,7 @@ internal sealed class BrowserDesignTokens : IDisposable
 
 	private FileSystemWatcher? _watcher;
 
-	private Timer? _timer;
+	private System.Threading.Timer? _timer;
 
 	private string? _themePath;
 
@@ -90,21 +91,21 @@ internal sealed class BrowserDesignTokens : IDisposable
 
 	private float _fontSize = 9.5f;
 
-	private Color _canvas = ColorTranslator.FromHtml("#F4F0FA");
+	private Color _canvas = ColorTranslator.FromHtml("#111215");
 
-	private Color _surface = ColorTranslator.FromHtml("#FFF9FC");
+	private Color _surface = ColorTranslator.FromHtml("#181A1F");
 
-	private Color _raised = Color.White;
+	private Color _raised = ColorTranslator.FromHtml("#20232A");
 
-	private Color _accent = ColorTranslator.FromHtml("#7950D9");
+	private Color _accent = ColorTranslator.FromHtml("#4F8EF7");
 
-	private Color _text = ColorTranslator.FromHtml("#20172C");
+	private Color _text = ColorTranslator.FromHtml("#EDF0F5");
 
-	private Color _muted = ColorTranslator.FromHtml("#777082");
+	private Color _muted = ColorTranslator.FromHtml("#8B929E");
 
-	private Color _warning = ColorTranslator.FromHtml("#B54561");
+	private Color _warning = ColorTranslator.FromHtml("#E05D5D");
 
-	private Color _border = ColorTranslator.FromHtml("#D9D0E5");
+	private Color _border = ColorTranslator.FromHtml("#2C303A");
 
 	public static BrowserDesignTokens Current => _current ?? throw new InvalidOperationException("Theme module is not initialized.");
 
@@ -149,7 +150,7 @@ internal sealed class BrowserDesignTokens : IDisposable
 			WriteTheme(BrowserAppearance.Default, "1.1.0");
 		}
 		TryReload();
-		_timer = new Timer(delegate
+		_timer = new System.Threading.Timer(delegate
 		{
 			TryReload();
 		}, null, -1, -1);
@@ -323,5 +324,137 @@ internal sealed class BrowserDesignTokens : IDisposable
 	{
 		_watcher?.Dispose();
 		_timer?.Dispose();
+	}
+
+	internal static void ApplyMenuTheme(ContextMenuStrip menu, bool lightOverride = false)
+	{
+		Color surface = lightOverride ? Color.White : Current.Surface;
+		Color raised = lightOverride ? Color.FromArgb(228, 228, 232) : Current.Raised;
+		Color border = lightOverride ? Color.FromArgb(212, 212, 218) : Current.Border;
+		Color text = lightOverride ? Color.FromArgb(24, 24, 27) : Current.Text;
+		Color muted = lightOverride ? Color.FromArgb(113, 113, 122) : Current.Muted;
+		Color accent = Current.Accent;
+
+		menu.ShowImageMargin = false;
+		menu.BackColor = surface;
+		menu.ForeColor = text;
+		menu.Renderer = new StudioMenuRenderer(surface, raised, border, text, muted, accent);
+		ApplyMenuItemsTheme(menu.Items, surface, text, muted, menu.Renderer);
+	}
+
+	private static void ApplyMenuItemsTheme(ToolStripItemCollection items, Color surface, Color text, Color muted, ToolStripRenderer renderer)
+	{
+		foreach (ToolStripItem item in items)
+		{
+			item.BackColor = surface;
+			item.ForeColor = item.Enabled ? text : muted;
+			if (item is ToolStripDropDownItem dropDownItem && dropDownItem.HasDropDownItems)
+			{
+				dropDownItem.DropDown.BackColor = surface;
+				dropDownItem.DropDown.ForeColor = text;
+				dropDownItem.DropDown.Renderer = renderer;
+				if (dropDownItem.DropDown is ToolStripDropDownMenu dropDownMenu)
+				{
+					dropDownMenu.ShowImageMargin = false;
+				}
+				ApplyMenuItemsTheme(dropDownItem.DropDownItems, surface, text, muted, renderer);
+			}
+		}
+	}
+
+	private sealed class StudioMenuRenderer : ToolStripProfessionalRenderer
+	{
+		private readonly Color _surface;
+		private readonly Color _raised;
+		private readonly Color _border;
+		private readonly Color _text;
+		private readonly Color _muted;
+		private readonly Color _accent;
+
+		public StudioMenuRenderer(Color surface, Color raised, Color border, Color text, Color muted, Color accent)
+			: base(new StudioColorTable(surface, raised, border))
+		{
+			_surface = surface;
+			_raised = raised;
+			_border = border;
+			_text = text;
+			_muted = muted;
+			_accent = accent;
+			RoundedEdges = false;
+		}
+
+		protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
+		{
+			using SolidBrush brush = new SolidBrush(_surface);
+			e.Graphics.FillRectangle(brush, e.AffectedBounds);
+		}
+
+		protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+		{
+			using Pen pen = new Pen(_border);
+			Rectangle rect = new Rectangle(0, 0, e.AffectedBounds.Width - 1, e.AffectedBounds.Height - 1);
+			e.Graphics.DrawRectangle(pen, rect);
+		}
+
+		protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+		{
+			Rectangle rect = new Rectangle(2, 1, e.Item.Width - 5, e.Item.Height - 2);
+			if (e.Item.Selected && e.Item.Enabled)
+			{
+				using SolidBrush fill = new SolidBrush(_raised);
+				using Pen pen = new Pen(_accent);
+				e.Graphics.FillRectangle(fill, rect);
+				e.Graphics.DrawRectangle(pen, rect);
+				return;
+			}
+			using SolidBrush bg = new SolidBrush(_surface);
+			e.Graphics.FillRectangle(bg, e.Item.ContentRectangle);
+		}
+
+		protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+		{
+			e.TextColor = e.Item.Enabled ? _text : _muted;
+			base.OnRenderItemText(e);
+		}
+
+		protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
+		{
+			e.ArrowColor = e.Item?.Enabled == false ? _muted : _text;
+			base.OnRenderArrow(e);
+		}
+
+		protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+		{
+			int y = e.Item.Height / 2;
+			using Pen pen = new Pen(_border);
+			e.Graphics.DrawLine(pen, 8, y, e.Item.Width - 8, y);
+		}
+	}
+
+	private sealed class StudioColorTable : ProfessionalColorTable
+	{
+		private readonly Color _surface;
+		private readonly Color _raised;
+		private readonly Color _border;
+
+		public StudioColorTable(Color surface, Color raised, Color border)
+		{
+			_surface = surface;
+			_raised = raised;
+			_border = border;
+			UseSystemColors = false;
+		}
+
+		public override Color ToolStripDropDownBackground => _surface;
+		public override Color MenuBorder => _border;
+		public override Color MenuItemBorder => _raised;
+		public override Color MenuItemSelected => _raised;
+		public override Color MenuItemSelectedGradientBegin => _raised;
+		public override Color MenuItemSelectedGradientEnd => _raised;
+		public override Color ImageMarginGradientBegin => _surface;
+		public override Color ImageMarginGradientMiddle => _surface;
+		public override Color ImageMarginGradientEnd => _surface;
+		public override Color SeparatorDark => _border;
+		public override Color SeparatorLight => _border;
 	}
 }
