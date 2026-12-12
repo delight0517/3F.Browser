@@ -161,6 +161,44 @@ internal static class DedicatedPopupHostRegistry
 		return false;
 	}
 
+	internal static bool TryAcquireOrCreateMediaForm(out DedicatedPopupForm? form)
+	{
+		if (TryAcquireStandby(out DedicatedPopupForm? existing, out _) && existing != null && !existing.IsDisposed)
+		{
+			form = existing;
+			return true;
+		}
+		Form? target = _primaryOwner;
+		if (target == null || target.IsDisposed || !target.IsHandleCreated)
+		{
+			form = null;
+			return false;
+		}
+		try
+		{
+			if (!target.InvokeRequired)
+			{
+				form = new DedicatedPopupForm(target);
+				return true;
+			}
+			DedicatedPopupForm? created = null;
+			target.Invoke(delegate
+			{
+				if (!target.IsDisposed && target.IsHandleCreated)
+				{
+					created = new DedicatedPopupForm(target);
+				}
+			});
+			form = created;
+			return created != null;
+		}
+		catch
+		{
+			form = null;
+			return false;
+		}
+	}
+
 	internal static void BindBrowser(int browserId, IBrowser browser, DedicatedPopupForm? form, string? initialUrl, int width, int height)
 	{
 		if (form == null || form.IsDisposed)
@@ -333,7 +371,7 @@ internal sealed class DedicatedPopupForm : Form
 			_alertResetTimer.Stop();
 			if (!IsDisposed)
 			{
-				_statusLabel.Text = "구글검색·이탈 차단";
+				_statusLabel.Text = _isMediaPopup ? "영상 재생 전용" : "구글검색·이탈 차단";
 				_statusLabel.ForeColor = Color.FromArgb(191, 174, 160);
 			}
 		};
@@ -450,6 +488,9 @@ internal sealed class DedicatedPopupForm : Form
 					Show();
 					Activate();
 				}
+				_lockBadge.Text = "🎬 3F 영상 팝업";
+				MaximizeBox = true;
+				LayoutHeader();
 				UpdateHostText(url);
 				_statusLabel.Text = "영상 재생 전용 · 준비 중";
 				_statusLabel.ForeColor = Color.FromArgb(212, 136, 78);
@@ -610,7 +651,9 @@ internal sealed class DedicatedPopupForm : Form
 			 uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)))
 		{
 			_hostLabel.Text = uri.IdnHost;
-			Text = $"3F 결제·인증 전용 팝업 · {uri.IdnHost}";
+			Text = _isMediaPopup
+				? $"3F 영상 전용 팝업 · {uri.IdnHost}"
+				: $"3F 결제·인증 전용 팝업 · {uri.IdnHost}";
 		}
 		else
 		{
@@ -658,4 +701,3 @@ internal sealed class DedicatedPopupForm : Form
 		base.Dispose(disposing);
 	}
 }
-

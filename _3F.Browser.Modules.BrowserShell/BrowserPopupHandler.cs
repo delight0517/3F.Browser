@@ -2,7 +2,9 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 using CefSharp;
 using CefSharp.Handler;
 
@@ -293,6 +295,123 @@ internal sealed class BrowserPopupHandler : LifeSpanHandler
 		return true;
 	}
 
+	internal static bool IsHongikMediaPopupUrl(string? targetUrl)
+	{
+		if (string.IsNullOrWhiteSpace(targetUrl) || !Uri.TryCreate(targetUrl, UriKind.Absolute, out Uri? uri))
+		{
+			return false;
+		}
+		if (!uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) || !string.IsNullOrEmpty(uri.UserInfo))
+		{
+			return false;
+		}
+		string host = uri.IdnHost.TrimEnd('.').ToLowerInvariant();
+		if (host != "cn2.hongik.ac.kr" && !host.EndsWith(".hongik.ac.kr", StringComparison.OrdinalIgnoreCase))
+		{
+			return false;
+		}
+		return uri.AbsolutePath.StartsWith("/mod/vod/", StringComparison.OrdinalIgnoreCase);
+	}
+
+	private static bool TryOpenHongikMediaPopup(IBrowser browser, string targetUrl, int width, int height)
+	{
+		if (!DedicatedPopupHostRegistry.TryAcquireOrCreateMediaForm(out DedicatedPopupForm? form) || form == null)
+		{
+			return false;
+		}
+		ICookieManager? cm = null;
+		try
+		{
+			cm = browser.GetHost()?.RequestContext?.GetCookieManager(null)
+				?? Cef.GetGlobalRequestContext()?.GetCookieManager(null);
+		}
+		catch
+		{
+			cm = Cef.GetGlobalRequestContext()?.GetCookieManager(null);
+		}
+		form.ShowMediaPendingAsync(targetUrl, width, height);
+		_ = Task.Run(async delegate
+		{
+			string cookiesJson = "[]";
+			try
+			{
+				if (cm != null)
+				{
+					var collected = new List<Cookie>();
+					var seen = new HashSet<string>(StringComparer.Ordinal);
+					string[] probeUrls = { targetUrl, "https://cn2.hongik.ac.kr/", "https://hongik.ac.kr/" };
+					foreach (string probeUrl in probeUrls)
+					{
+						try
+						{
+							List<Cookie> list = await cm.VisitUrlCookiesAsync(probeUrl, includeHttpOnly: true).WaitAsync(TimeSpan.FromSeconds(5.0)).ConfigureAwait(continueOnCapturedContext: false);
+							foreach (Cookie c in list)
+							{
+								string domain = string.IsNullOrWhiteSpace(c.Domain) ? "cn2.hongik.ac.kr" : c.Domain;
+								string trimmedHost = domain.TrimStart('.').ToLowerInvariant();
+								if (trimmedHost != "hongik.ac.kr" && !trimmedHost.EndsWith(".hongik.ac.kr", StringComparison.OrdinalIgnoreCase))
+								{
+									continue;
+								}
+								string path = string.IsNullOrEmpty(c.Path) ? "/" : c.Path;
+								string key = $"{c.Name}\n{domain}\n{path}";
+								if (seen.Add(key))
+								{
+									collected.Add(new Cookie
+									{
+										Name = c.Name,
+										Value = c.Value,
+										Domain = domain,
+										Path = path,
+										Secure = c.Secure,
+										HttpOnly = c.HttpOnly,
+										SameSite = c.SameSite,
+										Expires = c.Expires
+									});
+								}
+							}
+						}
+						catch
+						{
+						}
+					}
+					var payload = new List<object>(collected.Count);
+					foreach (Cookie c in collected)
+					{
+						string sameSite = c.SameSite switch
+						{
+							CefSharp.Enums.CookieSameSite.NoRestriction => c.Secure ? "none" : "lax",
+							CefSharp.Enums.CookieSameSite.StrictMode => "strict",
+							_ => "lax"
+						};
+						double? expires = c.Expires.HasValue
+							? (double)new DateTimeOffset(c.Expires.Value.ToUniversalTime()).ToUnixTimeSeconds()
+							: (double?)null;
+						payload.Add(new
+						{
+							name = c.Name,
+							value = c.Value,
+							domain = c.Domain,
+							path = c.Path,
+							secure = c.Secure,
+							httpOnly = c.HttpOnly,
+							sameSite,
+							expires
+						});
+					}
+					cookiesJson = JsonSerializer.Serialize(payload);
+					Program.QaLog($"3F Rust media WebView2 prepared hongik cookies count={payload.Count}");
+				}
+			}
+			catch (Exception ex)
+			{
+				Program.QaLog($"3F Rust media cookie read failed type={ex.GetType().Name}");
+			}
+			form.AttachMediaWebViewAsync(targetUrl, cookiesJson);
+		});
+		return true;
+	}
+
 	private static bool IsTransientBlankTarget(string? targetUrl)
 	{
 		if (string.IsNullOrWhiteSpace(targetUrl))
@@ -542,89 +661,124 @@ internal sealed class BrowserPopupHandler : LifeSpanHandler
 		return false;
 	}
 
+	private static string TryGetSafeFrameUrl(IFrame? frame)
+	{
+		try
+		{
+			if (frame != null && frame.IsValid)
+			{
+				return frame.Url ?? string.Empty;
+			}
+		}
+		catch
+		{
+		}
+		return string.Empty;
+	}
+
 	protected override bool OnBeforePopup(IWebBrowser chromiumWebBrowser, IBrowser browser, IFrame frame, string targetUrl, string targetFrameName, WindowOpenDisposition targetDisposition, bool userGesture, IPopupFeatures popupFeatures, IWindowInfo windowInfo, IBrowserSettings browserSettings, ref bool noJavascriptAccess, out IWebBrowser newBrowser)
 	{
 		newBrowser = null!;
 		try
 		{
-			_003CobservePopupAttempt_003EP?.Invoke(targetUrl, userGesture, targetDisposition, targetFrameName);
-		}
-		catch
-		{
-		}
-		if (_appSpec != null)
-		{
-			if (!string.IsNullOrWhiteSpace(targetUrl) && _appSpec.IsTopLevelNavigationAllowed(targetUrl))
+			try
 			{
-				chromiumWebBrowser.LoadUrl(targetUrl);
+				_003CobservePopupAttempt_003EP?.Invoke(targetUrl, userGesture, targetDisposition, targetFrameName);
 			}
-			else
+			catch
 			{
-				Program.QaLog($"3F App lockdown blocked popup app={_appSpec.Id} url={targetUrl}");
-				_appBlocked?.Invoke($"3F App 잠금: '{_appSpec.Name}'에서는 새 창이나 외부 팝업을 열 수 없습니다.");
 			}
-			return true;
-		}
-		if (ExternalProtocolLauncher.TryLaunchExternalProtocol(targetUrl))
-		{
-			Program.QaLog($"CEF popup routed to external OS protocol: {targetUrl}");
-			return true;
-		}
-		if (browser.IsPopup)
-		{
-			if (!IsAllowedSpecialPopupDestination(browser.Identifier, targetUrl, isRedirect: false, out string denyReason))
+			if (_appSpec != null)
 			{
-				Program.QaLog($"CEF nested popup blocked inside special popup id={browser.Identifier} url={targetUrl} reason={denyReason}");
-				DedicatedPopupHostRegistry.NotifyBlocked(browser.Identifier, denyReason);
-				_appBlocked?.Invoke($"🔒 3F 전용 팝업 잠금: {denyReason}");
+				if (!string.IsNullOrWhiteSpace(targetUrl) && _appSpec.IsTopLevelNavigationAllowed(targetUrl))
+				{
+					chromiumWebBrowser.LoadUrl(targetUrl);
+				}
+				else
+				{
+					Program.QaLog($"3F App lockdown blocked popup app={_appSpec.Id} url={targetUrl}");
+					_appBlocked?.Invoke($"3F App 잠금: '{_appSpec.Name}'에서는 새 창이나 외부 팝업을 열 수 없습니다.");
+				}
 				return true;
 			}
-		}
-		bool flag = targetFrameName.StartsWith("__3f_background_tab_", StringComparison.Ordinal);
-		bool value = IsTabDisposition(targetDisposition);
-		if (!flag && !browser.IsPopup && (IsTransientBlankTarget(targetUrl) || (!value && !IsFocusFenseSensitivePopupTarget(targetUrl) && IsSafeWebPopupUrl(targetUrl))))
-		{
-			string openerHost = Uri.TryCreate(frame.Url, UriKind.Absolute, out Uri? fUri) ? fUri.IdnHost.TrimEnd('.').ToLowerInvariant() : string.Empty;
-			string? initialTargetHost = Uri.TryCreate(targetUrl, UriKind.Absolute, out Uri? tUri) && (tUri.Scheme == Uri.UriSchemeHttp || tUri.Scheme == Uri.UriSchemeHttps)
-				? tUri.IdnHost.TrimEnd('.').ToLowerInvariant()
-				: null;
-			int pw = (popupFeatures?.Width is int fw && fw > 0) ? fw : 540;
-			int ph = (popupFeatures?.Height is int fh && fh > 0) ? fh : 640;
-			DedicatedPopupForm? hostForm = null;
-			if (DedicatedPopupHostRegistry.TryAcquireStandby(out DedicatedPopupForm? acquired, out nint viewportHandle) && viewportHandle != 0)
+			if (ExternalProtocolLauncher.TryLaunchExternalProtocol(targetUrl))
 			{
-				windowInfo.SetAsChild(viewportHandle, 0, 0, Math.Clamp(pw, 420, 1180), Math.Clamp(ph, 420, 900));
-				hostForm = acquired;
-				Program.QaLog($"CEF popup hosted inside 3F DedicatedPopupForm viewport=0x{viewportHandle:X} opener={openerHost} target={initialTargetHost ?? "about:blank"}");
+				Program.QaLog($"CEF popup routed to external OS protocol: {targetUrl}");
+				return true;
 			}
-			PendingScopes.Enqueue(new PopupSessionScope(openerHost, initialTargetHost, hostForm, pw, ph));
-			UnmanagedChromiumWindowGuard.NotifyAuthorizedPopupOpening();
-			Program.QaLog($"CEF popup allowed dedicated special window disposition={targetDisposition} userGesture={userGesture} url={targetUrl}");
-			return false;
-		}
-		if (!browser.IsPopup && IsFocusFenseSensitivePopupTarget(targetUrl))
-		{
-			if (TryResolveTabTarget(targetUrl, targetDisposition, userGesture, out string routedUrl) || TryResolveUserPopup(targetUrl, userGesture, out routedUrl))
+			if (browser.IsPopup)
 			{
-				_003CopenInTab_003EP(routedUrl, flag || targetDisposition == WindowOpenDisposition.NewBackgroundTab);
+				if (!IsAllowedSpecialPopupDestination(browser.Identifier, targetUrl, isRedirect: false, out string denyReason))
+				{
+					Program.QaLog($"CEF nested popup blocked inside special popup id={browser.Identifier} url={targetUrl} reason={denyReason}");
+					DedicatedPopupHostRegistry.NotifyBlocked(browser.Identifier, denyReason);
+					_appBlocked?.Invoke($"🔒 3F 전용 팝업 잠금: {denyReason}");
+					return true;
+				}
 			}
-			_appBlocked?.Invoke("🔒 구글 검색·유튜브·웹툰 등 외부 탐색은 팝업이 아닌 3F 메인 탭(FocusFence 규칙 적용)으로만 이동합니다.");
-			Program.QaLog($"CEF sensitive popup cancelled and tab-routed url={targetUrl}");
+			bool flag = targetFrameName.StartsWith("__3f_background_tab_", StringComparison.Ordinal);
+			bool value = IsTabDisposition(targetDisposition);
+			if (!flag && !browser.IsPopup && IsHongikMediaPopupUrl(targetUrl))
+			{
+				int pw = (popupFeatures?.Width is int fw && fw > 0) ? fw : 1005;
+				int ph = (popupFeatures?.Height is int fh && fh > 0) ? fh : 755;
+				if (TryOpenHongikMediaPopup(browser, targetUrl, pw, ph))
+				{
+					Program.QaLog($"CEF popup routed to Rust WebView2 media host url={targetUrl}");
+					return true;
+				}
+			}
+			if (!flag && !browser.IsPopup && (IsTransientBlankTarget(targetUrl) || (!value && !IsFocusFenseSensitivePopupTarget(targetUrl) && IsSafeWebPopupUrl(targetUrl))))
+			{
+				string openerUrl = TryGetSafeFrameUrl(frame);
+				string openerHost = Uri.TryCreate(openerUrl, UriKind.Absolute, out Uri? fUri) ? fUri.IdnHost.TrimEnd('.').ToLowerInvariant() : string.Empty;
+				string? initialTargetHost = Uri.TryCreate(targetUrl, UriKind.Absolute, out Uri? tUri) && (tUri.Scheme == Uri.UriSchemeHttp || tUri.Scheme == Uri.UriSchemeHttps)
+					? tUri.IdnHost.TrimEnd('.').ToLowerInvariant()
+					: null;
+				BrowserCrashReporter.RecordBreadcrumb("Popup", $"DedicatedPopup opener={openerHost} target={initialTargetHost ?? "about:blank"}");
+				int pw = (popupFeatures?.Width is int fw && fw > 0) ? fw : 540;
+				int ph = (popupFeatures?.Height is int fh && fh > 0) ? fh : 640;
+				DedicatedPopupForm? hostForm = null;
+				if (DedicatedPopupHostRegistry.TryAcquireStandby(out DedicatedPopupForm? acquired, out nint viewportHandle) && viewportHandle != 0)
+				{
+					windowInfo.SetAsChild(viewportHandle, 0, 0, Math.Clamp(pw, 420, 1180), Math.Clamp(ph, 420, 900));
+					hostForm = acquired;
+					Program.QaLog($"CEF popup hosted inside 3F DedicatedPopupForm viewport=0x{viewportHandle:X} opener={openerHost} target={initialTargetHost ?? "about:blank"}");
+				}
+				PendingScopes.Enqueue(new PopupSessionScope(openerHost, initialTargetHost, hostForm, pw, ph));
+				UnmanagedChromiumWindowGuard.NotifyAuthorizedPopupOpening();
+				Program.QaLog($"CEF popup allowed dedicated special window disposition={targetDisposition} userGesture={userGesture} url={targetUrl}");
+				return false;
+			}
+			if (!browser.IsPopup && IsFocusFenseSensitivePopupTarget(targetUrl))
+			{
+				if (TryResolveTabTarget(targetUrl, targetDisposition, userGesture, out string routedUrl) || TryResolveUserPopup(targetUrl, userGesture, out routedUrl))
+				{
+					_003CopenInTab_003EP(routedUrl, flag || targetDisposition == WindowOpenDisposition.NewBackgroundTab);
+				}
+				_appBlocked?.Invoke("🔒 구글 검색·유튜브·웹툰 등 외부 탐색은 팝업이 아닌 3F 메인 탭(FocusFence 규칙 적용)으로만 이동합니다.");
+				Program.QaLog($"CEF sensitive popup cancelled and tab-routed url={targetUrl}");
+				return true;
+			}
+			if (browser.IsPopup)
+			{
+				DedicatedPopupHostRegistry.NotifyBlocked(browser.Identifier, "팝업 내 새 창·탭 열기 차단");
+				_appBlocked?.Invoke("🔒 3F 전용 팝업에서는 새 창이나 외부 탭을 열 수 없습니다.");
+				return true;
+			}
+			string url;
+			bool flag2 = TryResolveTabTarget(targetUrl, targetDisposition, userGesture, out url);
+			if (flag2)
+			{
+				_003CopenInTab_003EP(url, flag || targetDisposition == WindowOpenDisposition.NewBackgroundTab);
+			}
+			Program.QaLog($"CEF popup disposition={targetDisposition} tabDisposition={value} managedBackgroundTab={flag} userGesture={userGesture} routed={flag2}");
 			return true;
 		}
-		if (browser.IsPopup)
+		catch (Exception ex)
 		{
-			DedicatedPopupHostRegistry.NotifyBlocked(browser.Identifier, "팝업 내 새 창·탭 열기 차단");
-			_appBlocked?.Invoke("🔒 3F 전용 팝업에서는 새 창이나 외부 탭을 열 수 없습니다.");
+			BrowserCrashReporter.RecordHandledFault("CEF.OnBeforePopup", ex, BrowserCrashReporter.SanitizeUrlForLog(targetUrl));
 			return true;
 		}
-		string url;
-		bool flag2 = TryResolveTabTarget(targetUrl, targetDisposition, userGesture, out url);
-		if (flag2)
-		{
-			_003CopenInTab_003EP(url, flag || targetDisposition == WindowOpenDisposition.NewBackgroundTab);
-		}
-		Program.QaLog($"CEF popup disposition={targetDisposition} tabDisposition={value} managedBackgroundTab={flag} userGesture={userGesture} routed={flag2}");
-		return true;
 	}
 }
