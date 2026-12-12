@@ -61,6 +61,8 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 
 	private BudgetPolicy? _policy;
 
+	private readonly HashSet<string> _suppressedStatisticsExemptTitleKeywords = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
 	private DateTimeOffset _lastAttempt = DateTimeOffset.MinValue;
 
 	private int _syncing;
@@ -114,8 +116,55 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 		{
 			lock (_gate)
 			{
-				return GetMergedKeywords(_policy?.StatisticsExemptTitleKeywords);
+				return GetMergedKeywords(_policy?.StatisticsExemptTitleKeywords)
+					.Where(keyword => !_suppressedStatisticsExemptTitleKeywords.Contains(NormalizeTitleKeyword(keyword)))
+					.ToArray();
 			}
+		}
+	}
+
+	internal bool CanRemoveStatisticsExemptTitleKeyword(string keyword, string title)
+	{
+		string normalizedKeyword = NormalizeTitleKeyword(keyword);
+		string normalizedTitle = NormalizeTitleKeyword(title);
+		if (normalizedKeyword.Length < 2 || normalizedKeyword.Length > 120 || normalizedTitle.Length == 0)
+		{
+			return false;
+		}
+		lock (_gate)
+		{
+			return !_suppressedStatisticsExemptTitleKeywords.Contains(normalizedKeyword)
+				&& GetMergedKeywords(_policy?.StatisticsExemptTitleKeywords)
+					.Any(value => string.Equals(NormalizeTitleKeyword(value), normalizedKeyword, StringComparison.OrdinalIgnoreCase))
+				&& TitleContainsKeyword(normalizedTitle, normalizedKeyword);
+		}
+	}
+
+	internal bool RemoveStatisticsExemptTitleKeyword(string keyword, string title)
+	{
+		string normalizedKeyword = NormalizeTitleKeyword(keyword);
+		string normalizedTitle = NormalizeTitleKeyword(title);
+		if (normalizedKeyword.Length < 2 || normalizedKeyword.Length > 120 || normalizedTitle.Length == 0)
+		{
+			return false;
+		}
+		lock (_gate)
+		{
+			if (_suppressedStatisticsExemptTitleKeywords.Contains(normalizedKeyword)
+				|| !GetMergedKeywords(_policy?.StatisticsExemptTitleKeywords)
+					.Any(value => string.Equals(NormalizeTitleKeyword(value), normalizedKeyword, StringComparison.OrdinalIgnoreCase))
+				|| !TitleContainsKeyword(normalizedTitle, normalizedKeyword))
+			{
+				return false;
+			}
+			_suppressedStatisticsExemptTitleKeywords.Add(normalizedKeyword);
+			if (!PersistStateLocked())
+			{
+				_suppressedStatisticsExemptTitleKeywords.Remove(normalizedKeyword);
+				return false;
+			}
+			_lastSyncStatus = "profile-title-keyword-removed";
+			return true;
 		}
 	}
 
@@ -776,6 +825,17 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 			{
 				return;
 			}
+			if (rootElement.TryGetProperty("suppressedStatisticsExemptTitleKeywords", out JsonElement suppressedKeywords)
+				&& suppressedKeywords.ValueKind == JsonValueKind.Array && suppressedKeywords.GetArrayLength() <= 1000)
+			{
+				foreach (JsonElement item in suppressedKeywords.EnumerateArray())
+				{
+					if (item.ValueKind != JsonValueKind.String) continue;
+					string normalized = NormalizeTitleKeyword(item.GetString());
+					if (normalized.Length >= 2 && normalized.Length <= 120)
+						_suppressedStatisticsExemptTitleKeywords.Add(normalized);
+				}
+			}
 			if (rootElement.TryGetProperty("deviceId", out var value4) && value4.ValueKind == JsonValueKind.String && Guid.TryParseExact(value4.GetString(), "N", out var _))
 			{
 				_deviceId = value4.GetString();
@@ -862,7 +922,7 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 		}
 	}
 
-	private void PersistStateLocked()
+	private bool PersistStateLocked()
 	{
 		string text = _statePath + ".tmp";
 		try
@@ -883,6 +943,7 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 					endMs = x.EndMs
 				}),
 				policySource = _policySource,
+				suppressedStatisticsExemptTitleKeywords = _suppressedStatisticsExemptTitleKeywords.OrderBy(keyword => keyword, StringComparer.OrdinalIgnoreCase).ToArray(),
 				dailyUsageFloor = _dailyFloor.Capture(),
 				policy = new
 				{
@@ -896,6 +957,7 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 				intervals = _shared.Select(((long Start, long End) x) => new long[2] { x.Start, x.End })
 			}));
 			File.Move(text, _statePath, overwrite: true);
+			return true;
 		}
 		catch (Exception ex) when (((ex is IOException || ex is UnauthorizedAccessException) ? 1 : 0) != 0)
 		{
@@ -909,8 +971,15 @@ internal sealed class YoutubeBudgetSyncClient : IDisposable
 			catch
 			{
 			}
+			return false;
 		}
 	}
+
+	private static string NormalizeTitleKeyword(string? value) =>
+		YoutubeTitleKeywordMatcher.Normalize(value);
+
+	private static bool TitleContainsKeyword(string title, string keyword) =>
+		YoutubeTitleKeywordMatcher.Matches(title, keyword);
 
 	private static string[] GetMergedKeywords(IEnumerable<string>? existing)
 	{

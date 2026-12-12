@@ -30,7 +30,9 @@ internal sealed class WildcardBlockDialog : Form
 	private bool _saving;
 	private WildcardBlockRule? _ruleBeingEdited;
 
-	internal WildcardBlockRule? CreatedRule { get; private set; }
+	internal IReadOnlyList<WildcardBlockRule> CreatedRules { get; private set; } = Array.Empty<WildcardBlockRule>();
+
+	internal WildcardBlockRule? CreatedRule => CreatedRules.Count > 0 ? CreatedRules[0] : null;
 
 	internal WildcardBlockRule? ReplacedRule { get; private set; }
 
@@ -57,7 +59,7 @@ internal sealed class WildcardBlockDialog : Form
 		MaximizeBox = false;
 		MinimizeBox = false;
 		ShowInTaskbar = false;
-		ClientSize = new Size(560, 490);
+		ClientSize = new Size(560, 540);
 		BackColor = tokens.Canvas;
 		ForeColor = tokens.Text;
 		Font = new Font(tokens.FontFamily, tokens.FontSize);
@@ -128,14 +130,18 @@ internal sealed class WildcardBlockDialog : Form
 		patternPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
 		patternPanel.Controls.Add(new Label
 		{
-			Text = "와일드카드 URL 일부 또는 키워드",
+			Text = "와일드카드 URL 또는 키워드 (줄바꿈·쉼표로 여러 개 입력 가능)",
 			AutoSize = true,
 			Margin = new Padding(0, 0, 0, 4)
 		}, 0, 0);
 		_patternBox.Dock = DockStyle.Top;
+		_patternBox.Multiline = true;
+		_patternBox.AcceptsReturn = true;
+		_patternBox.ScrollBars = ScrollBars.Vertical;
+		_patternBox.Height = 76;
 		_patternBox.BackColor = tokens.Raised;
 		_patternBox.ForeColor = tokens.Text;
-		_patternBox.PlaceholderText = "예: yandong 또는 *yandong*";
+		_patternBox.PlaceholderText = "예: yandong 또는 여러 줄 붙여넣기\r\nhttps://boards.4chan.org/aco/\r\nhttps://boards.4chan.org/y/";
 		string? seed = !string.IsNullOrWhiteSpace(initialPattern)
 			? initialPattern.Trim()
 			: WildcardBlockRule.SuggestPatternFromUrl(currentUrl);
@@ -337,13 +343,19 @@ internal sealed class WildcardBlockDialog : Form
 		_matchTitleCheckBox.Enabled = true;
 		_matchUrlCheckBox.Enabled = true;
 
-		bool valid = WildcardBlockRule.TryCreate(
-			_patternBox.Text,
-			_matchTitleCheckBox.Checked,
-			_matchUrlCheckBox.Checked,
-			out _,
-			out string? error);
+		IReadOnlyList<WildcardBlockRule> parsedRules = Array.Empty<WildcardBlockRule>();
+		string? error;
+		bool valid = _ruleBeingEdited != null
+			? WildcardBlockRule.TryCreate(_patternBox.Text, _matchTitleCheckBox.Checked, _matchUrlCheckBox.Checked, out _, out error)
+			: WildcardBlockRule.TryCreateMany(_patternBox.Text, _matchTitleCheckBox.Checked, _matchUrlCheckBox.Checked, out parsedRules, out error);
 		_confirmButton.Enabled = valid;
+		if (_ruleBeingEdited == null && valid && parsedRules.Count > 1)
+		{
+			_confirmButton.Text = $"{parsedRules.Count}개 추가";
+			_validationLabel.ForeColor = BrowserDesignTokens.Current.Accent;
+			_validationLabel.Text = $"{parsedRules.Count}개의 와일드카드 URL/키워드가 한 번에 추가됩니다.";
+			return;
+		}
 		_validationLabel.ForeColor = BrowserDesignTokens.Current.Warning;
 		_validationLabel.Text = valid ? string.Empty : (error ?? string.Empty);
 	}
@@ -354,12 +366,51 @@ internal sealed class WildcardBlockDialog : Form
 		{
 			return;
 		}
-		if (!WildcardBlockRule.TryCreate(
+		if (_ruleBeingEdited is WildcardBlockRule oldRule)
+		{
+			if (!WildcardBlockRule.TryCreate(
+				_patternBox.Text,
+				_matchTitleCheckBox.Checked,
+				_matchUrlCheckBox.Checked,
+				out WildcardBlockRule? singleRule,
+				out string? singleError) || singleRule == null)
+			{
+				_validationLabel.ForeColor = BrowserDesignTokens.Current.Warning;
+				_validationLabel.Text = singleError ?? "입력값을 확인해 주세요.";
+				return;
+			}
+			_saving = true;
+			_validationLabel.ForeColor = BrowserDesignTokens.Current.Muted;
+			_validationLabel.Text = "기존 규칙은 유지하고 FF의 3시간 뒤 수정 예약을 등록하는 중...";
+			UpdateValidationState();
+			try
+			{
+				(bool ok, string message) = await FocusFenseWildcardBlockClient.ReplaceRuleAsync(oldRule, singleRule, _dialogCts.Token).ConfigureAwait(true);
+				if (ok)
+				{
+					ReplacedRule = oldRule;
+					CreatedRules = new[] { singleRule };
+					DialogResult = DialogResult.OK;
+					Close();
+					return;
+				}
+				_saving = false;
+				UpdateValidationState();
+				_validationLabel.ForeColor = BrowserDesignTokens.Current.Warning;
+				_validationLabel.Text = message;
+			}
+			catch (OperationCanceledException)
+			{
+			}
+			return;
+		}
+
+		if (!WildcardBlockRule.TryCreateMany(
 			_patternBox.Text,
 			_matchTitleCheckBox.Checked,
 			_matchUrlCheckBox.Checked,
-			out WildcardBlockRule? rule,
-			out string? error) || rule == null)
+			out IReadOnlyList<WildcardBlockRule> rules,
+			out string? error) || rules.Count == 0)
 		{
 			_validationLabel.ForeColor = BrowserDesignTokens.Current.Warning;
 			_validationLabel.Text = error ?? "입력값을 확인해 주세요.";
@@ -367,19 +418,43 @@ internal sealed class WildcardBlockDialog : Form
 		}
 		_saving = true;
 		_validationLabel.ForeColor = BrowserDesignTokens.Current.Muted;
-		_validationLabel.Text = _ruleBeingEdited is null
+		_validationLabel.Text = rules.Count == 1
 			? "새 FF 와일드카드 규칙을 저장하는 중..."
-			: "기존 규칙은 유지하고 FF의 3시간 뒤 수정 예약을 등록하는 중...";
+			: $"새 FF 와일드카드 규칙 {rules.Count}개를 순서대로 저장하는 중...";
 		UpdateValidationState();
 		try
 		{
-			(bool ok, string message) = _ruleBeingEdited is WildcardBlockRule oldRule
-				? await FocusFenseWildcardBlockClient.ReplaceRuleAsync(oldRule, rule, _dialogCts.Token).ConfigureAwait(true)
-				: await FocusFenseWildcardBlockClient.AddRuleAsync(rule, _dialogCts.Token).ConfigureAwait(true);
-			if (ok)
+			List<WildcardBlockRule> added = new List<WildcardBlockRule>();
+			string? lastError = null;
+			for (int i = 0; i < rules.Count; i++)
 			{
-				ReplacedRule = _ruleBeingEdited;
-				CreatedRule = rule;
+				WildcardBlockRule item = rules[i];
+				if (rules.Count > 1)
+				{
+					_validationLabel.Text = $"저장 중 ({i + 1}/{rules.Count}): {item.Pattern}";
+				}
+				(bool ok, string message) = await FocusFenseWildcardBlockClient.AddRuleAsync(item, _dialogCts.Token).ConfigureAwait(true);
+				if (ok)
+				{
+					added.Add(item);
+				}
+				else
+				{
+					lastError = $"{item.Pattern}: {message}";
+				}
+			}
+			if (added.Count > 0 && lastError == null)
+			{
+				ReplacedRule = null;
+				CreatedRules = added;
+				DialogResult = DialogResult.OK;
+				Close();
+				return;
+			}
+			if (added.Count > 0)
+			{
+				ReplacedRule = null;
+				CreatedRules = added;
 				DialogResult = DialogResult.OK;
 				Close();
 				return;
@@ -387,7 +462,7 @@ internal sealed class WildcardBlockDialog : Form
 			_saving = false;
 			UpdateValidationState();
 			_validationLabel.ForeColor = BrowserDesignTokens.Current.Warning;
-			_validationLabel.Text = message;
+			_validationLabel.Text = lastError ?? "규칙을 저장하지 못했습니다.";
 		}
 		catch (OperationCanceledException)
 		{

@@ -141,7 +141,7 @@ internal static class FocusFenseResultFilter
 		obj["moduleVersion"] = filterModule.Version;
 		obj["moduleSha256"] = filterModule.Sha256;
 		string newValue = JsonSerializer.Serialize(JsonSerializer.Serialize(obj));
-		return filterModule.Template.Replace("__3F_FOCUSFENSE_CONFIG_JSON__", newValue, StringComparison.Ordinal);
+		return YoutubeTitleKeywordMatcher.JavaScriptSource + Environment.NewLine + filterModule.Template.Replace("__3F_FOCUSFENSE_CONFIG_JSON__", newValue, StringComparison.Ordinal);
 	}
 
 	private static FilterModule ReadCandidate(string directory)

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Text;
@@ -54,6 +55,53 @@ internal sealed record WildcardBlockRule(string Pattern, bool MatchTitle, bool M
 		}
 		string rawKeyword = ToKeywordValue(normalized, matchTitle, matchUrl);
 		rule = new WildcardBlockRule(normalized, matchTitle, matchUrl, rawKeyword);
+		return true;
+	}
+
+	internal static bool TryCreateMany(string? rawInput, bool matchTitle, bool matchUrl, out IReadOnlyList<WildcardBlockRule> rules, out string? error)
+	{
+		rules = Array.Empty<WildcardBlockRule>();
+		error = null;
+		if (!matchTitle && !matchUrl)
+		{
+			error = "옵션을 1개 이상 선택해 주세요.";
+			return false;
+		}
+		if (string.IsNullOrWhiteSpace(rawInput))
+		{
+			error = "차단할 URL 일부 또는 키워드를 입력해 주세요.";
+			return false;
+		}
+		string[] tokens = rawInput.Split(new[] { '\r', '\n', ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+		if (tokens.Length == 0)
+		{
+			error = "차단할 URL 일부 또는 키워드를 입력해 주세요.";
+			return false;
+		}
+		List<WildcardBlockRule> list = new List<WildcardBlockRule>();
+		HashSet<string> seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+		foreach (string token in tokens)
+		{
+			if (string.IsNullOrWhiteSpace(token))
+			{
+				continue;
+			}
+			if (!TryCreate(token, matchTitle, matchUrl, out WildcardBlockRule? parsed, out string? itemError) || parsed == null)
+			{
+				error = $"{token}: {itemError}";
+				return false;
+			}
+			if (seen.Add(parsed.RawKeyword))
+			{
+				list.Add(parsed);
+			}
+		}
+		if (list.Count == 0)
+		{
+			error = "차단할 URL 일부 또는 키워드를 입력해 주세요.";
+			return false;
+		}
+		rules = list;
 		return true;
 	}
 
@@ -211,6 +259,14 @@ internal sealed record WildcardBlockRule(string Pattern, bool MatchTitle, bool M
 	private static string NormalizePattern(string value)
 	{
 		string normalized = value.Trim().Trim('*').Trim().ToLowerInvariant();
+		if (normalized.StartsWith("https://", StringComparison.Ordinal))
+		{
+			normalized = normalized.Substring(8);
+		}
+		else if (normalized.StartsWith("http://", StringComparison.Ordinal))
+		{
+			normalized = normalized.Substring(7);
+		}
 		while (normalized.Contains("**", StringComparison.Ordinal))
 		{
 			normalized = normalized.Replace("**", "*", StringComparison.Ordinal);

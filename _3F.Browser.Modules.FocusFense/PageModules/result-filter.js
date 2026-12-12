@@ -223,7 +223,7 @@
                   return query.includes('주소') && /(?:link|링크|모음|모움|사이트)/i.test(query);
                 } catch (_) { return false; }
               };
-              const statsExemptTitleKeywords = (cfg.statisticsExemptTitleKeywords || []).map(normalize).filter(x => x.length >= 2);
+              const statsExemptTitleKeywords = [...new Set((cfg.statisticsExemptTitleKeywords || []).map(value => window.__3fYoutubeTitleKeywordMatcher?.normalize(value) || '').filter(x => x.length >= 2))];
               const pageAllowed = () => youtube
                 ? (cfg.youtubeCardRules === true || (location.pathname.toLowerCase() === '/results' ? (cfg.youtubeResults || cfg.hideYoutubeResultsWhenBudgetExceeded || statsExemptTitleKeywords.length > 0) : (location.pathname === '/' || location.pathname === '') ? cfg.youtubeHome : false))
                 : cfg.searchResults && (isGoogleImagesPage() || location.pathname.toLowerCase() === '/search' || (ddg && new URL(location.href).searchParams.has('q')));
@@ -243,6 +243,13 @@
                 node.querySelectorAll?.(selectors).forEach(title => result.push(title));
                 return result;
               };
+              const matchesExemptionKeyword = (title, keyword) => window.__3fYoutubeTitleKeywordMatcher?.matches(title, keyword) === true;
+              const matchedStatisticsExemptionKeyword = node => {
+                if (!youtube || !statsExemptTitleKeywords.length) return null;
+                const title = normalize(titleElements(node).map(visibleText).join(' '));
+                return statsExemptTitleKeywords.filter(keyword => matchesExemptionKeyword(title, keyword))
+                  .sort((left, right) => right.length - left.length)[0] || null;
+              };
               const wildcardTitleElements = node => {
                 const selectors = 'a#video-title,a#video-title-link,.yt-lockup-metadata-view-model__title,h2,h3,[role="heading"]';
                 const result = [];
@@ -250,20 +257,87 @@
                 node.querySelectorAll?.(selectors).forEach(title => result.push(title));
                 return result;
               };
-              const hasStatisticsExemption = node => {
-                if (!youtube || !statsExemptTitleKeywords.length) return false;
-                const title = normalize(titleElements(node).map(visibleText).join(' '));
-                return title.length > 0 && statsExemptTitleKeywords.some(keyword => title.includes(keyword));
-              };
+              const hasStatisticsExemption = node => !!matchedStatisticsExemptionKeyword(node);
               const setStatisticsExemptionHighlight = (node, enabled) => {
+                const keyword = enabled ? matchedStatisticsExemptionKeyword(node) : null;
                 for (const title of titleElements(node)) {
-                  if (enabled) title.setAttribute('data-3f-youtube-stat-exempt', '1');
-                  else title.removeAttribute('data-3f-youtube-stat-exempt');
+                  if (keyword) {
+                    title.setAttribute('data-3f-youtube-stat-exempt', '1');
+                    title.setAttribute('data-3f-youtube-stat-exempt-keyword', keyword);
+                  } else {
+                    title.removeAttribute('data-3f-youtube-stat-exempt');
+                    title.removeAttribute('data-3f-youtube-stat-exempt-keyword');
+                  }
                 }
               };
               const clearStatisticsExemptionHighlights = () => {
-                document.querySelectorAll('[data-3f-youtube-stat-exempt="1"]').forEach(title => title.removeAttribute('data-3f-youtube-stat-exempt'));
+                document.querySelectorAll('[data-3f-youtube-stat-exempt="1"]').forEach(title => {
+                  title.removeAttribute('data-3f-youtube-stat-exempt');
+                  title.removeAttribute('data-3f-youtube-stat-exempt-keyword');
+                });
               };
+              let statisticsExemptionMenu = null;
+              let statisticsExemptionTitle = null;
+              const hideStatisticsExemptionMenu = () => {
+                if (statisticsExemptionMenu) statisticsExemptionMenu.hidden = true;
+                statisticsExemptionTitle = null;
+              };
+              const ensureStatisticsExemptionMenu = () => {
+                if (statisticsExemptionMenu?.isConnected) return statisticsExemptionMenu;
+                if (!document.body) return null;
+                const menu = document.createElement('div');
+                menu.setAttribute('role', 'menu');
+                menu.setAttribute('aria-label', '3F 키워드 작업');
+                menu.style.cssText = 'position:fixed;z-index:2147483647;min-width:190px;padding:4px;background:#20232a;border:1px solid #555b66;border-radius:6px;box-shadow:0 6px 24px rgba(0,0,0,.38);font:13px/1.4 system-ui,sans-serif;';
+                menu.hidden = true;
+                const removeButton = document.createElement('button');
+                removeButton.type = 'button';
+                removeButton.setAttribute('role', 'menuitem');
+                removeButton.textContent = '현재 키워드 없애기';
+                removeButton.style.cssText = 'display:block;width:100%;padding:8px 10px;border:0;border-radius:4px;background:transparent;color:#edf0f5;text-align:left;cursor:pointer;font:inherit;';
+                removeButton.addEventListener('mouseenter', () => { removeButton.style.background = '#363b45'; });
+                removeButton.addEventListener('mouseleave', () => { removeButton.style.background = 'transparent'; });
+                removeButton.addEventListener('click', () => {
+                  const target = statisticsExemptionTitle;
+                  const keyword = target?.getAttribute('data-3f-youtube-stat-exempt-keyword');
+                  const title = target?.textContent?.trim() || target?.getAttribute('title') || '';
+                  const documentId = window.__3fYoutubeBudgetObserverState?.documentId || '';
+                  hideStatisticsExemptionMenu();
+                  if (!target?.isConnected || !keyword || !documentId) return;
+                  try {
+                    window.CefSharp.PostMessage(JSON.stringify({
+                      type: '3f-youtube-exemption-keyword-remove-v1', documentId, keyword, title
+                    }));
+                  } catch (_) {}
+                });
+                menu.append(removeButton);
+                document.body.append(menu);
+                statisticsExemptionMenu = menu;
+                return menu;
+              };
+              const onStatisticsExemptionContextMenu = event => {
+                const target = event.target instanceof Element
+                  ? event.target.closest('[data-3f-youtube-stat-exempt="1"]') : null;
+                if (!target) { hideStatisticsExemptionMenu(); return; }
+                const keyword = target.getAttribute('data-3f-youtube-stat-exempt-keyword');
+                const menu = ensureStatisticsExemptionMenu();
+                if (!keyword || !menu) return;
+                event.preventDefault();
+                event.stopPropagation();
+                statisticsExemptionTitle = target;
+                menu.hidden = false;
+                menu.style.left = `${Math.max(4, Math.min(event.clientX, window.innerWidth - 210))}px`;
+                menu.style.top = `${Math.max(4, Math.min(event.clientY, window.innerHeight - 48))}px`;
+              };
+              const onStatisticsExemptionPointerDown = event => {
+                if (!statisticsExemptionMenu?.contains(event.target)) hideStatisticsExemptionMenu();
+              };
+              const onStatisticsExemptionKeyDown = event => {
+                if (event.key === 'Escape') hideStatisticsExemptionMenu();
+              };
+              document.addEventListener('contextmenu', onStatisticsExemptionContextMenu, true);
+              document.addEventListener('pointerdown', onStatisticsExemptionPointerDown, true);
+              document.addEventListener('keydown', onStatisticsExemptionKeyDown, true);
               const matches = node => {
                 if (blockedGoogleImagesQuery()) return true;
                 if (wildcardTitleRules.length) {
@@ -325,7 +399,7 @@
                 if (!node.hasAttribute('data-3f-focusfense-hidden'))
                   node.setAttribute('data-3f-focusfense-before',JSON.stringify([node.style.getPropertyValue('display'),node.style.getPropertyPriority('display')]));
                 node.setAttribute('data-3f-focusfense-hidden','1');
-                if (youtube && location.pathname.toLowerCase() === '/results') {
+                if (youtube && (location.pathname.toLowerCase() === '/results' || (() => { try { return localStorage.getItem('threef_youtube_see_only_allowed_v1') === '1'; } catch (_) { return false; } })())) {
                   try {
                     const before=JSON.parse(node.getAttribute('data-3f-focusfense-before')||'[]');
                     if(before[0])node.style.setProperty('display',before[0],before[1]);else node.style.removeProperty('display');
@@ -367,8 +441,11 @@
                   const statsExempt = hasStatisticsExemption(node);
                   setStatisticsExemptionHighlight(node, statsExempt);
                   const blockedByPolicy = matches(node);
-                  const hideForExhaustedBudget = youtube && location.pathname.toLowerCase() === '/results' &&
-                    cfg.hideYoutubeResultsWhenBudgetExceeded === true && budgetExceeded && !statsExempt;
+                  let seeOnlyAllowed = false;
+                  try { seeOnlyAllowed = localStorage.getItem('threef_youtube_see_only_allowed_v1') === '1'; } catch (_) {}
+                  const hideForExhaustedBudget = youtube &&
+                    (seeOnlyAllowed || (cfg.hideYoutubeResultsWhenBudgetExceeded === true && budgetExceeded)) &&
+                    !statsExempt;
                   if (blockedByPolicy || hideForExhaustedBudget) {
                     hideCard(node); hidden++;
                   } else if (node.getAttribute('data-3f-focusfense-hidden') === '1') restoreCard(node);
@@ -428,6 +505,12 @@
                 if (disposed) return;
                 disposed=true; observer.disconnect(); pending.clear();
                 clearStatisticsExemptionHighlights();
+                hideStatisticsExemptionMenu();
+                statisticsExemptionMenu?.remove();
+                statisticsExemptionMenu = null;
+                document.removeEventListener('contextmenu', onStatisticsExemptionContextMenu, true);
+                document.removeEventListener('pointerdown', onStatisticsExemptionPointerDown, true);
+                document.removeEventListener('keydown', onStatisticsExemptionKeyDown, true);
                 document.getElementById(highlightStyleId)?.remove();
                 document.getElementById(youtubeSearchMaskStyleId)?.remove();
                 window.removeEventListener('popstate',onPopState);
