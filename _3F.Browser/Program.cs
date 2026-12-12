@@ -502,6 +502,23 @@ internal static class Program
 				Visible = false
 			};
 			Require(youtubePlaybackIntervalTracker.Observe(current) == 1000 && youtubePlaybackIntervalTracker.LastObservationOutcome == "verified-playback", "YouTube daily accounting includes verified background playback, matching Firefox's media-event tracking");
+			YoutubePlaybackIntervalTracker previewTracker = new YoutubePlaybackIntervalTracker();
+			YoutubePlaybackIntervalTracker.PlaybackSample previewSample = new YoutubePlaybackIntervalTracker.PlaybackSample("qa-preview-doc", "inline-preview", 10000L, 1.0, 1.0, Foreground: true, Visible: true, Playing: true, Seeking: false, AdShowing: false, Ready: true);
+			YoutubePlaybackIntervalTracker.PlaybackSample previewSample2 = previewSample with
+			{
+				MonotonicMilliseconds = 11500L,
+				PositionSeconds = 2.5
+			};
+			YoutubePlaybackIntervalTracker.PlaybackSample previewSampleStop = previewSample2 with
+			{
+				MonotonicMilliseconds = 12000L,
+				PositionSeconds = 3.0,
+				Playing = false
+			};
+			string previewObserverScript = MainForm.BuildYoutubeMainObserverScript("qa-preview-doc");
+			Require(previewObserverScript.Contains("ytd-video-preview", StringComparison.Ordinal) && previewObserverScript.Contains("#inline-preview-player", StringComparison.Ordinal) && previewObserverScript.Contains("inline-preview", StringComparison.Ordinal) && previewObserverScript.Contains("lastHoveredCardTitle", StringComparison.Ordinal) && previewObserverScript.Contains("isPreviewVideo", StringComparison.Ordinal) && previewObserverScript.Contains("postStopIfNeeded", StringComparison.Ordinal) && previewTracker.Observe(previewSample) == 0L && previewTracker.Observe(previewSample2) == 1500 && previewTracker.LastObservationOutcome == "verified-playback" && previewTracker.Observe(previewSampleStop) == 0L && previewTracker.LastObservationOutcome == "media-not-playing", "YouTube thumbnail hover inline preview playback is observed and accounted in watch time");
+			string embedObserverScript = MainForm.BuildYoutubeEmbedObserverScript("qa-embed-doc");
+			Require(MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://www.youtube.com/"), null) && !MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://music.youtube.com/"), null) && MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://blog.naver.com/post/1"), new Uri("https://www.youtube.com/embed/aqz-KE-bpKQ")) && MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://band.us/band/1"), new Uri("https://www.youtube-nocookie.com/embed/aqz-KE-bpKQ")) && !MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://blog.naver.com/post/1"), null) && embedObserverScript.Contains("threefFocusFenseBudgetBlocked", StringComparison.Ordinal) && embedObserverScript.Contains("isPreview:false", StringComparison.Ordinal), "External YouTube embed playback origins and budget pause enforcement are accepted");
 			string dataRoot3 = Path.Combine(text, "synthetic-budget-sync");
 			YoutubeBudgetContractHandler youtubeBudgetContractHandler = new YoutubeBudgetContractHandler();
 			JsonElement value;
@@ -1613,6 +1630,12 @@ internal static class Program
 					if (_3F.Browser.Modules.BrowserShell.CaptionDragPanel.BeginCaptionDrag(IntPtr.Zero))
 					{
 						throw new InvalidOperationException("threef_begin_caption_drag(0) should return false.");
+					}
+					string ytPreviewScript = MainForm.BuildYoutubeMainObserverScript("qa-preview-check");
+					string ytEmbedScript = MainForm.BuildYoutubeEmbedObserverScript("qa-embed-check");
+					if (!ytPreviewScript.Contains("ytd-video-preview", StringComparison.Ordinal) || !ytPreviewScript.Contains("#inline-preview-player", StringComparison.Ordinal) || !ytPreviewScript.Contains("threefFocusFenseBudgetBlocked", StringComparison.Ordinal) || !ytEmbedScript.Contains("threefFocusFenseBudgetBlocked", StringComparison.Ordinal) || !MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://www.youtube.com/"), null) || MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://music.youtube.com/"), null) || !MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://blog.naver.com/post/1"), new Uri("https://www.youtube.com/embed/aqz-KE-bpKQ")) || !MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://band.us/band/1"), new Uri("https://www.youtube-nocookie.com/embed/aqz-KE-bpKQ")) || MainForm.IsYoutubePlaybackOriginAllowed(new Uri("https://blog.naver.com/post/1"), null))
+					{
+						throw new InvalidOperationException("YouTube preview/embed observer or origin check failed.");
 					}
 					Console.WriteLine("3F source check OK; appearance, new-tab render, safe-search rewrites, IP rule matching, wildcard blocking, and isolated history/bookmark persistence passed.");
 					return 0;
