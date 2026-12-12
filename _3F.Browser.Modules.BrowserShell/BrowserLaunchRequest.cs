@@ -124,7 +124,7 @@ internal static class BrowserLaunchRequest
 				}
 			}
 
-			if (text.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || text.EndsWith(".htm", StringComparison.OrdinalIgnoreCase))
+			if (text.EndsWith(".html", StringComparison.OrdinalIgnoreCase) || text.EndsWith(".htm", StringComparison.OrdinalIgnoreCase) || text.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase))
 			{
 				try
 				{

@@ -100,11 +100,12 @@ internal sealed class BrowserStartupIpc : IDisposable
                 using StreamReader reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
                 using StreamWriter writer = new StreamWriter(server, Encoding.UTF8, leaveOpen: true);
                 string? line = await reader.ReadLineAsync(_cts.Token).ConfigureAwait(false);
-                bool accepted = true;
-                if (!string.IsNullOrWhiteSpace(line))
+                bool accepted = line != null;
+                if (line != null)
                 {
                     try
                     {
+                        // Empty launch requests still activate the existing browser window.
                         accepted = Accept(line.Trim());
                     }
                     catch (Exception ex)

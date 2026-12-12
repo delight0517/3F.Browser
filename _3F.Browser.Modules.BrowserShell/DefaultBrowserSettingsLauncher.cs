@@ -14,7 +14,9 @@ internal static class DefaultBrowserSettingsLauncher
 
 	private const string RegisteredApplicationsPath = "Software\\RegisteredApplications";
 
-	private const string CapabilitiesPath = "Software\\3F\\Browser\\Capabilities";
+	private const string CapabilitiesPath = "Software\\Clients\\StartMenuInternet\\3F Browser\\Capabilities";
+
+	private const string LegacyCapabilitiesPath = "Software\\3F\\Browser\\Capabilities";
 
 	internal static void EnsureRegistered(string? executablePath = null)
 	{
@@ -68,40 +70,22 @@ internal static class DefaultBrowserSettingsLauncher
 		string fullPath = Path.GetFullPath(executablePath);
 		string command = "\"" + fullPath + "\" \"%1\"";
 		string icon = "\"" + fullPath + "\",0";
-		using RegistryKey registryKey = Registry.CurrentUser.OpenSubKey("Software\\RegisteredApplications");
+		using RegistryKey registryKey = Registry.CurrentUser.OpenSubKey(RegisteredApplicationsPath);
 		string text = registryKey?.GetValue("3F Browser") as string;
-		if (text != null && !string.Equals(text, "Software\\3F\\Browser\\Capabilities", StringComparison.OrdinalIgnoreCase))
+		if (text != null && !string.Equals(text, CapabilitiesPath, StringComparison.OrdinalIgnoreCase) && !string.Equals(text, LegacyCapabilitiesPath, StringComparison.OrdinalIgnoreCase))
 		{
 			throw new InvalidOperationException("A different 3F Browser registration already exists. It was left unchanged.");
 		}
-		using (RegistryKey registryKey2 = Registry.CurrentUser.OpenSubKey("Software\\3F\\Browser\\Capabilities"))
-		{
-			string text2 = registryKey2?.GetValue("ApplicationName") as string;
-			if (text2 != null && !string.Equals(text2, "3F Browser", StringComparison.Ordinal))
-			{
-				throw new InvalidOperationException("The existing 3F capabilities belong to another application. They were left unchanged.");
-			}
-			if (registryKey2 != null && text2 == null && text == null)
-			{
-				throw new InvalidOperationException("An unrecognized 3F capabilities key already exists. It was left unchanged.");
-			}
-			if (registryKey2 != null)
-			{
-				using RegistryKey registryKey3 = registryKey2.OpenSubKey("URLAssociations");
-				if (registryKey3 == null || !string.Equals(registryKey3.GetValue("http") as string, "3F.BrowserURL.http", StringComparison.OrdinalIgnoreCase) || !string.Equals(registryKey3.GetValue("https") as string, "3F.BrowserURL.https", StringComparison.OrdinalIgnoreCase))
-				{
-					throw new InvalidOperationException("Existing 3F URL capabilities differ from this version. They were left unchanged.");
-				}
-			}
-		}
+		ValidateCapabilitiesPath(CapabilitiesPath, text);
+		ValidateCapabilitiesPath(LegacyCapabilitiesPath, text);
 		EnsureProtocolIsOwnedOrAbsent("http", fullPath);
 		EnsureProtocolIsOwnedOrAbsent("https", fullPath);
-		bool flag = KeyExists("Software\\3F\\Browser\\Capabilities");
+		bool flag = KeyExists(CapabilitiesPath);
 		bool flag2 = KeyExists("Software\\Classes\\3F.BrowserURL.http");
 		bool flag3 = KeyExists("Software\\Classes\\3F.BrowserURL.https");
 		try
 		{
-			using (RegistryKey registryKey4 = Registry.CurrentUser.CreateSubKey("Software\\3F\\Browser\\Capabilities", writable: true) ?? throw new IOException("Could not create 3F Browser capabilities."))
+			using (RegistryKey registryKey4 = Registry.CurrentUser.CreateSubKey(CapabilitiesPath, writable: true) ?? throw new IOException("Could not create 3F Browser capabilities."))
 			{
 				registryKey4.SetValue("ApplicationName", "3F Browser", RegistryValueKind.String);
 				registryKey4.SetValue("ApplicationDescription", "3F Browser handles web links.", RegistryValueKind.String);
@@ -140,14 +124,20 @@ internal static class DefaultBrowserSettingsLauncher
 			}
 			catch { }
 			using RegistryKey registryKey6 = Registry.CurrentUser.CreateSubKey("Software\\RegisteredApplications", writable: true) ?? throw new IOException("Could not open the current-user RegisteredApplications key.");
-			registryKey6.SetValue("3F Browser", "Software\\3F\\Browser\\Capabilities", RegistryValueKind.String);
+			registryKey6.SetValue(AppName, CapabilitiesPath, RegistryValueKind.String);
 		}
 		catch
 		{
-			if (text == null)
+			using (RegistryKey? registryKey7 = Registry.CurrentUser.CreateSubKey(RegisteredApplicationsPath, writable: true))
 			{
-				using RegistryKey registryKey7 = Registry.CurrentUser.OpenSubKey("Software\\RegisteredApplications", writable: true);
-				registryKey7?.DeleteValue("3F Browser", throwOnMissingValue: false);
+				if (text == null)
+				{
+					registryKey7?.DeleteValue(AppName, throwOnMissingValue: false);
+				}
+				else
+				{
+					registryKey7?.SetValue(AppName, text, RegistryValueKind.String);
+				}
 			}
 			if (!flag2)
 			{
@@ -159,9 +149,36 @@ internal static class DefaultBrowserSettingsLauncher
 			}
 			if (!flag)
 			{
-				Registry.CurrentUser.DeleteSubKeyTree("Software\\3F\\Browser\\Capabilities", throwOnMissingSubKey: false);
+				Registry.CurrentUser.DeleteSubKeyTree(CapabilitiesPath, throwOnMissingSubKey: false);
 			}
 			throw;
+		}
+	}
+
+	private static void ValidateCapabilitiesPath(string path, string? registeredPath)
+	{
+		using RegistryKey? capabilitiesKey = Registry.CurrentUser.OpenSubKey(path);
+		if (capabilitiesKey == null)
+		{
+			return;
+		}
+
+		string? applicationName = capabilitiesKey.GetValue("ApplicationName") as string;
+		if (applicationName != null && !string.Equals(applicationName, AppName, StringComparison.Ordinal))
+		{
+			throw new InvalidOperationException("The existing 3F capabilities belong to another application. They were left unchanged.");
+		}
+		if (applicationName == null && !string.Equals(registeredPath, path, StringComparison.OrdinalIgnoreCase))
+		{
+			throw new InvalidOperationException("An unrecognized 3F capabilities key already exists. It was left unchanged.");
+		}
+
+		using RegistryKey? urlAssociations = capabilitiesKey.OpenSubKey("URLAssociations");
+		if (urlAssociations == null ||
+			!string.Equals(urlAssociations.GetValue("http") as string, "3F.BrowserURL.http", StringComparison.OrdinalIgnoreCase) ||
+			!string.Equals(urlAssociations.GetValue("https") as string, "3F.BrowserURL.https", StringComparison.OrdinalIgnoreCase))
+		{
+			throw new InvalidOperationException("Existing 3F URL capabilities differ from this version. They were left unchanged.");
 		}
 	}
 
@@ -205,3 +222,4 @@ internal static class DefaultBrowserSettingsLauncher
 		registryKey3.SetValue(string.Empty, command, RegistryValueKind.String);
 	}
 }
+
