@@ -241,7 +241,7 @@ internal sealed class ThreeFControlServer : IDisposable
 				AutoFlush = true
 			};
 			string text = await reader.ReadLineAsync(cancellationToken).ConfigureAwait(continueOnCapturedContext: false);
-			if (text == null || text.Length > 1048576)
+			if (text == null || text.Length > 16 * 1024 * 1024)
 			{
 				return;
 			}
@@ -292,7 +292,11 @@ internal sealed class ThreeFControlServer : IDisposable
 				operations = SupportedOperations,
 				vaultReady = true
 			}),
-			"navigate" => NavigateAsync(request.Url ?? GetStringParam(request.Params, "url"), request.TabId ?? GetStringParam(request.Params, "tabId")),
+			"navigate" => NavigateAsync(
+				request.Url ?? GetStringParam(request.Params, "url"),
+				request.TabId ?? GetStringParam(request.Params, "tabId"),
+				GetBoolParam(request.Params, "activate", false),
+				GetBoolParam(request.Params, "bringToFront", false)),
 			"new_tab" => NewTabAsync(request),
 			"switch_tab" => SwitchTabAsync(request.TabId ?? GetStringParam(request.Params, "tabId") ?? throw new ArgumentException("tabId is required.")),
 			"close" => CloseAsync(request.TabId ?? GetStringParam(request.Params, "tabId")),
@@ -393,7 +397,7 @@ internal sealed class ThreeFControlServer : IDisposable
 		return await _form.NewControlTabAsync(url, activate, agentOwned).ConfigureAwait(continueOnCapturedContext: true);
 	}
 
-	private async Task<object?> NavigateAsync(string? value, string? tabId)
+	private async Task<object?> NavigateAsync(string? value, string? tabId, bool activate = false, bool bringToFront = false)
 	{
 		Uri result;
 		bool flag = !Uri.TryCreate(value, UriKind.Absolute, out result);
@@ -406,6 +410,10 @@ internal sealed class ThreeFControlServer : IDisposable
 		if (flag)
 		{
 			throw new ArgumentException("Only absolute HTTP/HTTPS URLs are supported.");
+		}
+		if (activate || bringToFront)
+		{
+			return await _form.OpenUserTabAsync(result.AbsoluteUri, tabId, bringToFront).ConfigureAwait(continueOnCapturedContext: true);
 		}
 		return await _form.OpenControlTabAsync(result.AbsoluteUri, tabId).ConfigureAwait(continueOnCapturedContext: true);
 	}
@@ -433,7 +441,21 @@ internal sealed class ThreeFControlServer : IDisposable
 	private async Task<object?> InjectDraftAsync(ThreeFControlRequest request)
 	{
 		string platform = string.IsNullOrWhiteSpace(request.Platform) ? "brunch" : request.Platform.Trim().ToLowerInvariant();
-		return await _form.InjectPublishDraftAsync(platform, request.Url, request.Title ?? string.Empty, request.Subtitle ?? string.Empty, request.Body ?? string.Empty).ConfigureAwait(continueOnCapturedContext: true);
+		string? tabId = request.TabId ?? GetStringParam(request.Params, "tabId");
+		string? noteId = GetStringParam(request.Params, "noteId");
+		bool overwrite = GetBoolParam(request.Params, "overwrite", true);
+		bool autoLogin = GetBoolParam(request.Params, "autoLogin", true);
+		return await _form.InjectPublishDraftAsync(
+			platform,
+			request.Url,
+			tabId,
+			request.Title ?? string.Empty,
+			request.Subtitle ?? string.Empty,
+			request.Body ?? string.Empty,
+			_vault,
+			overwrite,
+			autoLogin,
+			noteId).ConfigureAwait(continueOnCapturedContext: true);
 	}
 
 	private static string? GetStringParam(JsonElement? element, string name)
