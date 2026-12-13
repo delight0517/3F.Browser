@@ -3188,7 +3188,7 @@ else if (string.Equals(@string, "3f-youtube-exemption-keyword-remove-v1", String
   const titleMatcher = window.__3fYoutubeTitleKeywordMatcher;
   const normalizeTitle = value => titleMatcher?.normalize(value) || '';
   const previewHostSelector = 'ytd-video-preview, #inline-preview-player, ytd-inline-preview-renderer';
-  const cardSelector = 'ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer, ytd-grid-video-renderer, ytd-playlist-video-renderer, ytd-reel-item-renderer, yt-lockup-view-model, ytd-video-preview, ytd-inline-preview-renderer';
+  const cardSelector = 'ytd-rich-item-renderer, ytd-rich-grid-media, ytd-video-renderer, ytd-compact-video-renderer, ytd-grid-video-renderer, ytd-playlist-video-renderer, ytd-reel-item-renderer, ytm-shorts-lockup-view-model, yt-lockup-view-model, ytd-video-preview, ytd-inline-preview-renderer';
   const getPreviewHost = (el) => el?.closest?.(previewHostSelector) || null;
   const isWatchSurface = () => /^\/(?:watch|shorts|live|embed)(?:\/|$)/i.test(location.pathname);
   const isPreviewVideo = (el) => !!el && (
@@ -3278,15 +3278,37 @@ else if (string.Equals(@string, "3f-youtube-exemption-keyword-remove-v1", String
   };
   let last = 0, video = null;
   let lastPostedPlaying = false, lastPostedVideoId = '', lastPostedPosition = 0, lastPostedRate = 1, lastPostedIsPreview = false;
+  let previewStopWatchdog = 0;
+  const clearPreviewWatchdog = () => {
+    if (previewStopWatchdog) {
+      clearInterval(previewStopWatchdog);
+      previewStopWatchdog = 0;
+    }
+  };
   window.__3fIsVideoExempt = () => isStatisticsExempt(video);
   const postStopIfNeeded = (now) => {
+    clearPreviewWatchdog();
     if (!lastPostedPlaying || !lastPostedVideoId) return;
+    const wasPreview = lastPostedIsPreview;
     lastPostedPlaying = false;
+    lastPostedIsPreview = false;
     last = now;
     CefSharp.PostMessage(JSON.stringify({type:'3f-youtube-playback-v1', documentId:state.documentId, videoId:lastPostedVideoId,
       monotonicMs:Math.floor(now), positionSeconds:lastPostedPosition, playbackRate:lastPostedRate,
       visible:document.visibilityState === 'visible', playing:false,
-      seeking:false, adShowing:false, ready:true, statisticsExempt:false, isPreview:lastPostedIsPreview}));
+      seeking:false, adShowing:false, ready:true, statisticsExempt:false, isPreview:wasPreview}));
+  };
+  const ensurePreviewWatchdog = () => {
+    if (previewStopWatchdog) return;
+    previewStopWatchdog = setInterval(() => {
+      if (!lastPostedPlaying || !lastPostedIsPreview) {
+        clearPreviewWatchdog();
+        return;
+      }
+      if (!video || !video.isConnected || video.paused || video.ended) {
+        postStopIfNeeded(performance.now());
+      }
+    }, 400);
   };
   const sample = (event) => {
     const now = performance.now();
@@ -3328,6 +3350,11 @@ else if (string.Equals(@string, "3f-youtube-exemption-keyword-remove-v1", String
     lastPostedPosition = video.currentTime;
     lastPostedRate = video.playbackRate;
     lastPostedIsPreview = isPreview;
+    if (lastPostedPlaying && lastPostedIsPreview) {
+      ensurePreviewWatchdog();
+    } else {
+      clearPreviewWatchdog();
+    }
     CefSharp.PostMessage(JSON.stringify({type:'3f-youtube-playback-v1', documentId:state.documentId, videoId:id,
       monotonicMs:Math.floor(now), positionSeconds:video.currentTime, playbackRate:video.playbackRate,
       visible:document.visibilityState === 'visible', playing:playingNow,
