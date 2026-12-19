@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>3F Browser · 로컬 진단</title>
+<style>
+body{font:16px system-ui;background:#111827;color:#e5e7eb;max-width:1050px;margin:40px auto;padding:16px}
+button{padding:10px 20px;margin-right:8px}section{display:flex;gap:16px}article{flex:1;background:#1f2937;padding:16px;border-radius:12px}
+canvas{width:100%;height:180px;background:#0b1220}pre{max-height:380px;overflow:auto;white-space:pre-wrap}small{color:#9ca3af}
+</style>
+<h1>호스트 · 게스트 진단</h1>
+<p>독립 Chromium 프로세스와 메모리 모의 방</p>
+<button id="start">시작</button><button id="stop">중지</button><span id="state"></span>
+<section><article><h2>호스트</h2><canvas id="host" width="480" height="180"></canvas><p id="hs"></p></article>
+<article><h2>게스트</h2><canvas id="guest" width="480" height="180"></canvas><p id="gs"></p></article></section>
+<h2>시간축</h2><pre id="events"></pre>
+<script>
+const token="__TOKEN__";
+async function command(path){await fetch(path,{method:"POST",headers:{"X-Lab-Token":token}});await refresh()}
+document.getElementById("start").onclick=()=>command("/start");document.getElementById("stop").onclick=()=>command("/stop");
+async function refresh(){
+const s=await (await fetch("/status")).json();
+document.getElementById("state").textContent=s.error?"오류: "+s.error:s.running?"실행 중":"대기";
+for(const [peer,label] of [["host","hs"],["guest","gs"]]){
+const e=s.events.filter(x=>x.peer===peer);
+const count=k=>e.filter(x=>x.kind===k).length;
+document.getElementById(label).textContent="송신 "+count("send")+" · 수신 "+count("receive")+" · JS 오류 "+count("js_error");
+const c=document.getElementById(peer).getContext("2d");c.clearRect(0,0,480,180);
+for(const [kind,y,color] of [["frame",30,"#38bdf8"],["send",80,"#34d399"],["receive",120,"#a78bfa"],["js_error",155,"#f87171"]]){
+c.fillStyle=color;c.fillText(kind,4,y);
+for(const x of e.filter(x=>x.kind===kind))c.fillRect(85+Math.min(390,x.ms/12000*390),y-9,3,12);
+}}
+document.getElementById("events").textContent=s.events.slice(-100).map(x=>x.ms+"ms "+x.peer+" "+x.kind+" "+x.value).join("\n");
+}
+refresh();setInterval(refresh,1000);
+</script>
