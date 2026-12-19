@@ -8,6 +8,16 @@ class LabTests(unittest.TestCase):
             lab.record("host", "frame", i)
         self.assertEqual(len(lab.snapshot()["events"]), 1000)
 
+    def test_rejects_untrusted_events(self):
+        lab = Lab()
+        for args in (("other", "frame", 1), ("host", "secret", 1),
+                     ("host", "frame", "payload"), ("host", "frame", -1)):
+            with self.assertRaises(ValueError):
+                lab.record(*args)
+
+    def test_runtime_is_explicit(self):
+        self.assertEqual(Lab().snapshot()["runtime"], "playwright-chromium")
+
     def test_stop_and_snapshot(self):
         lab = Lab()
         lab.stop()

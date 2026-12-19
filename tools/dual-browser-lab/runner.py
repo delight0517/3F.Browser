@@ -10,6 +10,8 @@ from time import monotonic
 
 ROOT = Path(__file__).parent
 PEERS = ("host", "guest")
+BACKEND_ID = "3f-dual-lab/playwright-chromium/v1"
+RUNTIME_KIND = "playwright-chromium"
 PAGE = """<!doctype html><canvas width="480" height="240"></canvas><script>
 let frame=0, position=0, remote=0;
 const ctx=document.querySelector('canvas').getContext('2d');
@@ -34,13 +36,17 @@ class Lab:
         self.started = 0
 
     def record(self, peer, kind, value=0):
+        if (peer not in PEERS or kind not in ("start", "stop", "send", "receive", "frame", "js_error")
+                or type(value) is not int or not 0 <= value <= 2**53 - 1):
+            raise ValueError("Invalid diagnostic event")
         with self.lock:
             self.events.append(dict(ms=round((monotonic()-self.started)*1000),
                                     peer=peer, kind=kind, value=value))
 
     def snapshot(self):
         with self.lock:
-            return dict(running=self.running, error=self.error, events=list(self.events))
+            return dict(backend=BACKEND_ID, runtime=RUNTIME_KIND, running=self.running,
+                        error=self.error, events=list(self.events))
 
     def start(self):
         with self.lock:
