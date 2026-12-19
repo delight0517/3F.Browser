@@ -297,6 +297,8 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 		return false;
 	}
 
+	private readonly FocusFenseRuleStore? _store;
+
 	internal Task InitialRefreshTask => _initialRefreshTask;
 
 	public event Action<string>? StatusChanged;
@@ -304,6 +306,8 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 	public FocusFenseRuleAdapter(bool autoRefresh = true, Func<CancellationToken, Task<string>>? snapshotReader = null, Func<string, int, Task<bool>>? acknowledgementSender = null, bool acknowledgeReceipt = true, Func<string, string, int, Task<bool>>? navigationDecisionSender = null)
 	{
 		_snapshotReader = snapshotReader;
+		// Injected readers (tests) never touch the on-disk store.
+		_store = snapshotReader == null ? FocusFenseRuleStore.CreateDefault() : null;
 		_acknowledgementSender = acknowledgementSender;
 		_navigationDecisionSender = navigationDecisionSender;
 		_acknowledgeReceipt = acknowledgeReceipt;
@@ -1046,6 +1050,11 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 		}
 		try
 		{
+			// Never run the CLI or the database export on the caller's (UI) thread.
+			if (_snapshotReader == null)
+			{
+				await Task.Yield();
+			}
 			_lifetime.Token.ThrowIfCancellationRequested();
 			string json;
 			if (_snapshotReader != null)
@@ -1054,8 +1063,10 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 			}
 			else
 			{
-				try
-				{
+					if (FocusFenseRuleStore.SimulateOffline)
+					{
+						throw new FileNotFoundException("FocusFense is simulated as unavailable.");
+					}
 					ProcessStartInfo processStartInfo = ResolveCliStartInfo();
 					processStartInfo.ArgumentList.Add("--json");
 					processStartInfo.ArgumentList.Add("rules");
@@ -1100,13 +1111,52 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 					{
 						throw new IOException("FocusFense rule read failed.");
 					}
-					TryWriteCachedSnapshotJson(json);
-				}
-				catch (Exception) when (!_lifetime.IsCancellationRequested && !HasSnapshot && TryReadCachedSnapshotJson(out string cachedJson))
+			}
+			await ApplySnapshotJsonAsync(json, _acknowledgeReceipt).ConfigureAwait(continueOnCapturedContext: false);
+			if (_store != null)
+			{
+				_store.SaveGood(json);
+				_store.MirrorSchedules(_lifetime.Token);
+			}
+		}
+		catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+		{
+		}
+		catch (Exception ex4) when (_store != null)
+		{
+			BrowserOpsLog.Write("FocusFense refresh failed type=" + ex4.GetType().Name + " message=" + ex4.Message + "; applying 3F saved rules");
+			try
+			{
+				TryReadCachedSnapshotJson(out string cachedJson);
+				string fallback = _store.BuildFallback(cachedJson.Length == 0 ? null : cachedJson, DateTimeOffset.UtcNow);
+				await ApplySnapshotJsonAsync(fallback, acknowledge: false).ConfigureAwait(continueOnCapturedContext: false);
+				lock (_gate)
 				{
-					json = cachedJson;
+					Status = "FocusFense unavailable (" + ex4.GetType().Name + ") · 3F saved rules applied · " + _domains.Length + " domains";
 				}
 			}
+			catch (Exception fallbackError)
+			{
+				BrowserOpsLog.Write("FocusFense saved rules could not be applied type=" + fallbackError.GetType().Name + " message=" + fallbackError.Message);
+			}
+			RaiseStatusChanged();
+		}
+		catch (Exception ex4)
+		{
+			lock (_gate)
+			{
+				Status = "FocusFense · rules unavailable (" + ex4.GetType().Name + ")";
+			}
+			RaiseStatusChanged();
+		}
+		finally
+		{
+			Volatile.Write(ref _refreshing, 0);
+		}
+	}
+
+	private async Task ApplySnapshotJsonAsync(string json, bool acknowledge)
+	{
 			using JsonDocument document = JsonDocument.Parse(json);
 			JsonElement rootElement = document.RootElement;
 			if (!rootElement.TryGetProperty("ok", out var value2) || !value2.GetBoolean() || !rootElement.TryGetProperty("data", out var value3))
@@ -1195,7 +1245,7 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 				_revision = revision;
 				_port = ((num >= 17361 && num <= 17372) ? num : 0);
 			}
-			flag2 = _acknowledgeReceipt;
+			flag2 = acknowledge;
 			if (flag2)
 			{
 				flag2 = await TryAcknowledgeAsync(revision, num).ConfigureAwait(continueOnCapturedContext: false);
@@ -1208,44 +1258,11 @@ internal sealed class FocusFenseRuleAdapter : IFocusFensePolicy, IDisposable, IA
 				Status = $"FocusFense 3F rules loaded · {domains.Length} domains · {keywords.Length} search terms · {videoIds.Count + handles.Count + channels.Count} YouTube rules · selective filtering {((hideSerp || hideYoutubeResults || hideYoutubeHomeFeed) ? "on" : "off")} · SafeSearch {(forceSafeSearch ? "on" : "off")} · protection {(enabled.GetValueOrDefault() ? "on" : "off")} · delivery receipt {value10} · CEF runtime interception unverified · extension-managed switch unsupported";
 			}
 			RaiseStatusChanged();
-		}
-		catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
-		{
-		}
-		catch (Exception ex4)
-		{
-			lock (_gate)
-			{
-				Status = ((_snapshotReadAt != DateTimeOffset.MinValue && DateTimeOffset.UtcNow - _snapshotReadAt <= TimeSpan.FromSeconds(90.0)) ? ("FocusFense · refresh failed (" + ex4.GetType().Name + "); recent snapshot still active") : ("FocusFense · rules unavailable (" + ex4.GetType().Name + "); web navigation held"));
-			}
-			RaiseStatusChanged();
-		}
-		finally
-		{
-			Volatile.Write(ref _refreshing, 0);
-		}
 	}
 
 	private static string GetCachedSnapshotPath()
 	{
 		return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "3F", "FocusFense", "rules-cache-v1.json");
-	}
-
-	private static void TryWriteCachedSnapshotJson(string json)
-	{
-		try
-		{
-			using JsonDocument doc = JsonDocument.Parse(json);
-			if (doc.RootElement.TryGetProperty("ok", out JsonElement ok) && ok.ValueKind == JsonValueKind.True && doc.RootElement.TryGetProperty("data", out _))
-			{
-				string path = GetCachedSnapshotPath();
-				Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-				File.WriteAllText(path, json);
-			}
-		}
-		catch
-		{
-		}
 	}
 
 	private static bool TryReadCachedSnapshotJson(out string cachedJson)

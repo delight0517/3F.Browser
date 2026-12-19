@@ -26,7 +26,7 @@ internal sealed class FocusFenseDnrController : IDisposable
 
 	private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
 
-	private readonly TaskCompletionSource<ChromiumWebBrowser> _controlBrowser = new TaskCompletionSource<ChromiumWebBrowser>(TaskCreationOptions.RunContinuationsAsynchronously);
+	private TaskCompletionSource<ChromiumWebBrowser> _controlBrowser = new TaskCompletionSource<ChromiumWebBrowser>(TaskCreationOptions.RunContinuationsAsynchronously);
 
 	private readonly SemaphoreSlim _applyGate = new SemaphoreSlim(1, 1);
 
@@ -47,6 +47,32 @@ internal sealed class FocusFenseDnrController : IDisposable
 	internal string LastRegistrationDiagnostic => _lastRegistrationDiagnostic;
 
 	internal string AppliedRevision => _appliedRevision;
+
+	internal string LastApplyDiagnostic { get; private set; } = "not-attempted";
+
+	internal bool IsRegistered => _controlBrowser.Task.IsCompletedSuccessfully;
+
+	/// <summary>Forgets the current control page so a reloaded or recreated one can register.</summary>
+	internal void ResetRegistration()
+	{
+		if (Volatile.Read(ref _disposed) != 0)
+		{
+			return;
+		}
+		if (_controlBrowser.Task.IsCompleted)
+		{
+			_controlBrowser = new TaskCompletionSource<ChromiumWebBrowser>(TaskCreationOptions.RunContinuationsAsynchronously);
+		}
+		_appliedPolicyHash = null;
+		_appliedRevision = "";
+		_lastRegistrationDiagnostic = "not-attempted";
+	}
+
+	private bool Fail(string reason)
+	{
+		LastApplyDiagnostic = reason + " registration=" + _lastRegistrationDiagnostic;
+		return false;
+	}
 
 	internal static string ConfigureCef(CefSettings settings, bool isolatedQa)
 	{
@@ -89,7 +115,7 @@ internal sealed class FocusFenseDnrController : IDisposable
 			{
 				return RejectRegistration("package-hash-mismatch configured=" + HashPrefix(text) + " current=" + HashPrefix(currentHash));
 			}
-			JavascriptResponse javascriptResponse = await browser.EvaluateScriptAsync("JSON.stringify(window.__3fFocusFenseDnrModule || null)").ConfigureAwait(continueOnCapturedContext: false);
+			JavascriptResponse javascriptResponse = await browser.EvaluateScriptAsync("JSON.stringify(window.__3fFocusFenseDnrModule || null)").WaitAsync(TimeSpan.FromSeconds(5.0)).ConfigureAwait(continueOnCapturedContext: false);
 			if (!javascriptResponse.Success || !(javascriptResponse.Result is string json))
 			{
 				return RejectRegistration("module-descriptor-unavailable");
@@ -110,7 +136,7 @@ internal sealed class FocusFenseDnrController : IDisposable
 			_lastRegistrationDiagnostic = "registered";
 			return true;
 		}
-		catch (Exception ex) when (((ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is InvalidOperationException || ex is KeyNotFoundException) ? 1 : 0) != 0)
+		catch (Exception ex) when (((ex is IOException || ex is UnauthorizedAccessException || ex is JsonException || ex is InvalidOperationException || ex is KeyNotFoundException || ex is TimeoutException) ? 1 : 0) != 0)
 		{
 			return RejectRegistration("validation-exception-" + ex.GetType().Name);
 		}
@@ -152,12 +178,12 @@ internal sealed class FocusFenseDnrController : IDisposable
 			ChromiumWebBrowser browser = await _controlBrowser.Task.WaitAsync(TimeSpan.FromSeconds(12.0)).ConfigureAwait(continueOnCapturedContext: false);
 			if (browser.IsDisposed || !browser.IsBrowserInitialized)
 			{
-				return false;
+				return Fail("control-browser-unavailable");
 			}
 			string currentHash = ComputePackageHash(ExtensionDirectory);
 			if (_packageHash == null || !string.Equals(currentHash, _packageHash, StringComparison.Ordinal))
 			{
-				return false;
+				return Fail("package-hash-changed");
 			}
 			if (string.Equals(_appliedPolicyHash, snapshot.PolicyHash, StringComparison.Ordinal))
 			{
@@ -188,26 +214,26 @@ internal sealed class FocusFenseDnrController : IDisposable
 								{
 									if (!(rootElement.GetProperty("moduleId").GetString() == "focusfense.websocket.dnr") || rootElement.GetProperty("apiVersion").GetInt32() != 1 || !(rootElement.GetProperty("version").GetString() == "1.0.0") || !(rootElement.GetProperty("extensionId").GetString() == "jihaffpcabhjidbhehagcnmmebhmokkp") || !(rootElement.GetProperty("policyHash").GetString() == snapshot.PolicyHash) || !(rootElement.GetProperty("revision").GetString() == snapshot.Revision) || rootElement.GetProperty("appliedRuleCount").GetInt32() != snapshot.Rules.Count)
 									{
-										return false;
+										return Fail("acknowledgement-mismatch");
 									}
 									_appliedPolicyHash = snapshot.PolicyHash;
 									_appliedRevision = snapshot.Revision;
 									report?.Invoke($"module={"focusfense.websocket.dnr"}@{"1.0.0"} api={1} sha256={currentHash} rules={snapshot.Rules.Count} revision={snapshot.Revision}");
 									return true;
 								}
-								return false;
+								return Fail("extension-rejected-policy");
 							}
 						}
 						await Task.Delay(50).ConfigureAwait(continueOnCapturedContext: false);
 					}
-					return false;
+					return Fail("extension-no-response");
 				}
 			}
-			return false;
+			return Fail("apply-script-failed");
 		}
 		catch (Exception ex) when (((ex is TimeoutException || ex is OperationCanceledException || ex is ObjectDisposedException || ex is InvalidOperationException || ex is IOException || ex is JsonException || ex is KeyNotFoundException) ? 1 : 0) != 0)
 		{
-			return false;
+			return Fail("exception-" + ex.GetType().Name);
 		}
 		finally
 		{

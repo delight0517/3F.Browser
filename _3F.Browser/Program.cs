@@ -1241,6 +1241,7 @@ internal static class Program
 
 	internal static void QaLog(string message)
 	{
+		_3F.Browser.Modules.FocusFense.BrowserOpsLog.Write(message);
 		if (_qaLogPath == null)
 		{
 			return;
@@ -1306,6 +1307,12 @@ internal static class Program
 			{
 				QaLog("process recognized as CefSharp subprocess; returning dispatch code");
 				return num2;
+			}
+			_3F.Browser.Modules.FocusFense.BrowserOpsLog.Initialize(text);
+			if (IsQa(args) && args.Contains<string>("--qa-profile-root", StringComparer.OrdinalIgnoreCase))
+			{
+				_3F.Browser.Modules.FocusFense.FocusFenseRuleStore.DirectoryOverride = Path.Combine(text, "FocusFense");
+				_3F.Browser.Modules.FocusFense.FocusFenseRuleStore.SimulateOffline = args.Contains<string>("--qa-ff-offline", StringComparer.OrdinalIgnoreCase);
 			}
 			if (args.Contains<string>("--qa-seed-session", StringComparer.OrdinalIgnoreCase))
 			{
@@ -1840,7 +1847,7 @@ internal static class Program
 				LogFile = Path.Combine(text, "Logs", "cef.log"),
 				LogSeverity = LogSeverity.Info
 			};
-			cefSettings2.CefCommandLineArgs["disable-features"] = "MediaRouter";
+			cefSettings2.CefCommandLineArgs["disable-features"] = "MediaRouter,DisableLoadExtensionCommandLineSwitch";
 			cefSettings2.CefCommandLineArgs["enable-chrome-runtime"] = "1";
 			cefSettings2.CefCommandLineArgs["autoplay-policy"] = IsQa(args) ? "no-user-gesture-required" : "user-gesture-required";
 			cefSettings2.CefCommandLineArgs["no-startup-window"] = "1";
@@ -1857,7 +1864,7 @@ internal static class Program
 			}
 			if (IsQa(args))
 			{
-				cefSettings2.CefCommandLineArgs["disable-features"] = "MediaRouter,ExtensionsMenuAccessControl,ExtensionsToolbarMenu";
+				cefSettings2.CefCommandLineArgs["disable-features"] = "MediaRouter,ExtensionsMenuAccessControl,ExtensionsToolbarMenu,DisableLoadExtensionCommandLineSwitch";
 			}
 			string value4 = FocusFenseDnrController.ConfigureCef(cefSettings2, IsQa(args));
 			IReadOnlyList<string> readOnlyList = ExtensionStore.LoadPaths(text);

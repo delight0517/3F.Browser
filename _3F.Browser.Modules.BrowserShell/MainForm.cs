@@ -234,6 +234,12 @@ internal sealed partial class MainForm : Form
 
 	private BrowserTab? _focusFenseDnrTab;
 
+	private bool _dnrDegraded;
+
+	private bool _dnrHealing;
+
+	private DateTime _dnrHealNotBeforeUtc;
+
 	private int _tabNumber;
 
 	private bool _showBookmarks = true;
@@ -2594,6 +2600,10 @@ else if (string.Equals(@string, "3f-youtube-exemption-keyword-remove-v1", String
 			}
 			if (e.ErrorCode != CefErrorCode.Aborted)
 			{
+				if (!tab2.AgentOwned)
+				{
+					Program.QaLog($"CEF load error code={e.ErrorCode} failedUrl={e.FailedUrl}");
+				}
 				BeginInvoke(delegate
 				{
 					if (!base.IsDisposed)
@@ -2660,11 +2670,8 @@ else if (string.Equals(@string, "3f-youtube-exemption-keyword-remove-v1", String
 		{
 			Program.QaLog("FocusFense DNR control module loaded id=focusfense.websocket.dnr api=1 version=1.0.0");
 			await _rules.InitialRefreshTask.ConfigureAwait(continueOnCapturedContext: true);
-			if (!(await ApplyFocusFenseDnrPolicyAsync().ConfigureAwait(continueOnCapturedContext: true)))
-			{
-				SetRuleStatus("FocusFense WebSocket policy unavailable · navigation held");
-			}
-			else if (_rules.HasSnapshot)
+			await ApplyFocusFenseDnrPolicyAsync().ConfigureAwait(continueOnCapturedContext: true);
+			if (_rules.HasSnapshot)
 			{
 				ResumePendingInitialNavigations();
 			}
@@ -6506,12 +6513,7 @@ else if (string.Equals(@string, "3f-youtube-exemption-keyword-remove-v1", String
 			return;
 		}
 		long navigationVersion = tab.NavigationVersion;
-		if (!(await ApplyFocusFenseDnrPolicyAsync().ConfigureAwait(continueOnCapturedContext: true)))
-		{
-			tab.PendingNavigation = target;
-			SetRuleStatus("FocusFense WebSocket policy unavailable · navigation held");
-			return;
-		}
+		await ApplyDnrBeforeNavigationAsync().ConfigureAwait(continueOnCapturedContext: true);
 		if (browser.IsDisposed || tab.NavigationVersion != navigationVersion)
 		{
 			ResumePendingInitialNavigationAsync(tab, browser, tab.PendingNavigation ?? target);
@@ -8773,16 +8775,83 @@ a:hover{border-color:#6366f1;background:#eef2ff}
 				SetRuleStatus("FocusFense rules unavailable · navigation held");
 				Program.QaLog("pending navigation held because no FocusFense snapshot is available host=" + (Uri.TryCreate(target, UriKind.Absolute, out Uri result) ? result.IdnHost : "invalid"));
 			}
-			else if (!(await ApplyFocusFenseDnrPolicyAsync().ConfigureAwait(continueOnCapturedContext: true)))
+			else
 			{
-				SetRuleStatus("FocusFense WebSocket policy unavailable · navigation held");
-			}
-			else if (!base.IsDisposed && !browser.IsDisposed && tab.NavigationVersion == navigationVersion && string.Equals(tab.PendingNavigation, target, StringComparison.Ordinal))
+				await ApplyDnrBeforeNavigationAsync().ConfigureAwait(continueOnCapturedContext: true);
+				if (!base.IsDisposed && !browser.IsDisposed && tab.NavigationVersion == navigationVersion && string.Equals(tab.PendingNavigation, target, StringComparison.Ordinal))
 			{
 				tab.PendingNavigation = null;
 				Program.QaLog("held initial navigation released after FocusFense snapshot revision=" + _rules.RulesRevision + " host=" + (Uri.TryCreate(target, UriKind.Absolute, out Uri result2) ? result2.IdnHost : "invalid"));
 				browser.Load(target);
+				}
 			}
+		}
+	}
+
+	// The DNR extension only covers WebSockets; page blocking is enforced in-process by
+	// FocusFenseNavigationHandler, so a DNR failure must never hold navigation.
+	private async Task ApplyDnrBeforeNavigationAsync()
+	{
+		if (_dnrDegraded)
+		{
+			return;
+		}
+		try
+		{
+			await ApplyFocusFenseDnrPolicyAsync().WaitAsync(TimeSpan.FromSeconds(3.0)).ConfigureAwait(continueOnCapturedContext: true);
+		}
+		catch (TimeoutException)
+		{
+			Program.QaLog("FocusFense DNR policy still pending after 3s; navigating with in-process blocking");
+		}
+	}
+
+	private async Task HealFocusFenseDnrAsync()
+	{
+		MainForm owner = _sharedWindowOwner ?? this;
+		if (owner._dnrHealing || DateTime.UtcNow < owner._dnrHealNotBeforeUtc || !owner._ownsFocusFenseDnrController || owner.IsDisposed)
+		{
+			return;
+		}
+		owner._dnrHealing = true;
+		try
+		{
+			int[] delaySeconds = { 2, 10, 30 };
+			for (int attempt = 0; attempt < delaySeconds.Length && !owner.IsDisposed; attempt++)
+			{
+				await Task.Delay(TimeSpan.FromSeconds(delaySeconds[attempt])).ConfigureAwait(continueOnCapturedContext: true);
+				if (owner.IsDisposed)
+				{
+					return;
+				}
+				// CloseTab closes a window that has no user tab, so only recreate beside one.
+				if (!owner._focusFenseDnrController.IsRegistered && owner._browserTabs.Any((BrowserTab item) => !item.AgentOwned))
+				{
+					Program.QaLog("FocusFense DNR self-heal recreating control tab attempt=" + (attempt + 1));
+					owner._focusFenseDnrController.ResetRegistration();
+					if (owner._focusFenseDnrTab != null)
+					{
+						owner.CloseTab(owner._focusFenseDnrTab);
+						owner._focusFenseDnrTab = null;
+					}
+					owner.EnsureFocusFenseDnrControlTab();
+				}
+				if (await owner.ApplyFocusFenseDnrPolicyAsync().ConfigureAwait(continueOnCapturedContext: true))
+				{
+					Program.QaLog("FocusFense DNR self-heal succeeded attempt=" + (attempt + 1));
+					return;
+				}
+			}
+			owner._dnrHealNotBeforeUtc = DateTime.UtcNow.AddMinutes(10.0);
+			Program.QaLog("FocusFense DNR self-heal gave up for 10 minutes; in-process navigation blocking stays active");
+		}
+		catch (Exception ex)
+		{
+			Program.QaLog("FocusFense DNR self-heal error type=" + ex.GetType().Name + " message=" + ex.Message);
+		}
+		finally
+		{
+			owner._dnrHealing = false;
 		}
 	}
 
@@ -8790,9 +8859,9 @@ a:hover{border-color:#6366f1;background:#eef2ff}
 	{
 		if (!(await ApplyFocusFenseDnrPolicyAsync().ConfigureAwait(continueOnCapturedContext: true)))
 		{
-			SetRuleStatus("FocusFense WebSocket policy refresh failed");
+			SetRuleStatus("FocusFense WebSocket policy refresh failed · pages still filtered in 3F");
 		}
-		else if (_rules.HasSnapshot)
+		if (_rules.HasSnapshot)
 		{
 			ResumePendingInitialNavigations();
 		}
@@ -8805,9 +8874,11 @@ a:hover{border-color:#6366f1;background:#eef2ff}
 		{
 			Program.QaLog("FocusFense DNR policy acknowledged " + detail);
 		}).ConfigureAwait(continueOnCapturedContext: true);
+		_dnrDegraded = !num;
 		if (!num)
 		{
-			Program.QaLog($"FocusFense DNR policy apply failed revision={snapshot.Revision} rules={snapshot.Rules.Count}");
+			Program.QaLog($"FocusFense DNR policy apply failed revision={snapshot.Revision} rules={snapshot.Rules.Count} reason={_focusFenseDnrController.LastApplyDiagnostic}");
+			_ = HealFocusFenseDnrAsync();
 		}
 		return num;
 	}
